@@ -1,0 +1,4 @@
+schedule_file = $HOME/.notes/schedule.json
+start_hour = 4
+end_hour = 21
+separator = dotted
