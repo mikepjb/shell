@@ -14,6 +14,17 @@
   helpers while keeping the main control flow easy to follow; avoid tiny wrappers
   created only to make a function shorter.
 
+- Use TigerBeetle-style big-endian variable names: put the most significant
+  word first and append qualifiers, including units before bounds. Prefer
+  `connection_delay_ms_min`, `connection_delay_ms_max`, and
+  `connection_count_max` over `min_connection_delay`, `max_connection_delay`,
+  and `max_connections`.
+
+- Use equally sized related names where natural (e.g. `source`/`target`) so
+  they line up in source. Do not abbreviate names, except conventional unit
+  suffixes such as `ms`. Strongly prefer `snake_case`; follow the language's
+  preferred casing where required by its conventions.
+
 - Bound untrusted input and resource use where relevant. Use assertions for
   programmer errors, not expected failures.
 
@@ -27,3 +38,6 @@
 
 - Run relevant validation after editing and report what ran, its result, and any
   remaining gap.
+
+- Always be specific about data type sizes, `u64` is better than `usize` which
+  changes dependending on system architecture.
