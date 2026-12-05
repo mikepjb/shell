@@ -104,6 +104,22 @@ You can use `:tags /search_term` to search your tags file inside vim.
 
 ## Navigation
 
+### Overview (`ov`)
+
+- In Vim, `go` or `:Ov .` searches the current directory; `gO` or `:Ov`
+  picks a definition in the current file. With an empty unnamed buffer, `gO` searches the current
+  directory instead. Modified buffers must be saved first; the selection opens
+  in the same Vim window.
+- From the terminal, use `ov file.go`, `ov src/`, or just `ov` (current
+  directory). The selection opens in Vim at its definition.
+- Requires `rg`, `spear`, Python 3, and Vim. Run `reload` to link the new script.
+  The picker shows and searches names only; duplicate names remain separate
+  entries in source order. `spear --print-index` keeps their locations distinct.
+- Uses single-line regex heuristics for Go, JS/TS, Python, Bash, Zig, Rust, and
+  Java definitions, not a language parser. Multiline declarations and some
+  method/type forms can be missed. Directory searches respect ripgrep ignores.
+
+
 - `:grep` will grep and populate the results in a quickfix list. Remember to use `%` for the current file and `-r` and `.` if you want to do a project wide search.
 
 - `:grep` inside vim is super useful, i.e `:grep TODO %` to list and move between all TODOs in the current file.

@@ -213,7 +213,7 @@ def run(terminal, choices, initial_query, requested_height):
             key = read_key(fd, decoder)
             if key == "enter":
                 if matches:
-                    chosen = choices[matches[cursor][0]]
+                    chosen = matches[cursor][0]
                 break
             if key == "eof":
                 break
@@ -246,6 +246,8 @@ def run(terminal, choices, initial_query, requested_height):
 def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-s", "--search", default="", help="initial query")
+    parser.add_argument("--print-index", action="store_true",
+                        help="print the zero-based input index instead of the choice")
     parser.add_argument("--height", default="18", help="UI height (at least 2) or full")
     parser.add_argument("--version", action="version", version=VERSION)
     args = parser.parse_args(argv)
@@ -266,7 +268,7 @@ def main(argv=None):
     except KeyboardInterrupt:
         return 130
     if choice is not None:
-        print(choice)
+        print(choice if args.print_index else choices[choice])
     return 0
 
 

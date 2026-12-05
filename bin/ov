@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Overview: pick a definition with rg and spear; open it in Vim."""
+
+import argparse
+import base64
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+
+# Single-line heuristics, not parsers. First capture is always the name.
+IDENTIFIER = r"([A-Za-z_$][A-Za-z0-9_$]*)"
+PATTERNS = {
+    "python": [rf"^\s*(?:async\s+)?(?:def|class)\s+{IDENTIFIER}"],
+    "go": [rf"^\s*func\s+(?:\([^)]*\)\s*)?{IDENTIFIER}\s*[\[(]",
+           rf"^\s*type\s+{IDENTIFIER}\s"],
+    "javascript": [
+        rf"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*{IDENTIFIER}",
+        rf"^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?(?:class|interface|type|enum)\s+{IDENTIFIER}",
+        rf"^\s*(?:export\s+)?(?:const|let|var)\s+{IDENTIFIER}\s*(?::[^=]+)?=\s*(?:async\s+)?(?:function\b|(?:\([^;]*\)|[\w$]+)\s*=>)",
+    ],
+    "zig": [rf"^\s*(?:pub\s+)?(?:export\s+)?(?:extern\s+)?(?:inline\s+)?fn\s+{IDENTIFIER}",
+            rf"^\s*(?:pub\s+)?const\s+{IDENTIFIER}\s*=\s*(?:(?:packed|extern)\s+)?(?:struct|enum|union)\b"],
+    "rust": [rf"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:fn|struct|enum|type|trait)\s+{IDENTIFIER}"],
+    "shell": [rf"^\s*(?:function\s+)?{IDENTIFIER}\s*\(\s*\)\s*\{{",
+              rf"^\s*function\s+{IDENTIFIER}(?:\s|\{{|$)"],
+    "java": [rf"^\s*(?:(?:public|protected|private|static|final|abstract|sealed)\s+)*(?:class|interface|enum|record)\s+{IDENTIFIER}",
+             rf"^\s*(?:(?:public|protected|private|static|final|abstract|synchronized|native|default)\s+)+(?:[\w<>\[\],.?]+\s+)+{IDENTIFIER}\s*\("],
+}
+LANGUAGES = {
+    ".py": "python", ".go": "go", ".zig": "zig", ".rs": "rust",
+    ".js": "javascript", ".jsx": "javascript", ".ts": "javascript",
+    ".tsx": "javascript", ".mjs": "javascript", ".cjs": "javascript",
+    ".sh": "shell", ".bash": "shell", ".java": "java",
+}
+
+
+def decode_field(field):
+    if "text" in field:
+        return field["text"]
+    return os.fsdecode(base64.b64decode(field["bytes"]))
+
+
+def read_definitions(paths):
+    command = ["rg", "--json", "--color=never", "--no-config"]
+    for patterns in PATTERNS.values():
+        for pattern in patterns:
+            command.extend(["-e", pattern])
+    command.extend(["--", *paths])
+    definitions = []
+    with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as process:
+        for record in process.stdout:
+            event = json.loads(record)
+            if event["type"] != "match":
+                continue
+            data = event["data"]
+            path = decode_field(data["path"])
+            line = decode_field(data["lines"])
+            language = LANGUAGES.get(Path(path).suffix)
+            patterns = PATTERNS[language] if language else sum(PATTERNS.values(), [])
+            for pattern in patterns:
+                match = re.search(pattern, line)
+                if match:
+                    definitions.append({"name": match[1], "path": os.path.abspath(path),
+                                        "line": data["line_number"]})
+                    break
+        status = process.wait()
+    if status not in (0, 1):
+        raise RuntimeError(f"rg failed (exit {status})")
+    return definitions
+
+
+def select_definition(definitions):
+    result = subprocess.run(
+        ["spear", "--print-index"],
+        input="".join(item["name"] + "\n" for item in definitions),
+        text=True, stdout=subprocess.PIPE, check=True,
+    )
+    if not result.stdout.strip():
+        return None
+    index = int(result.stdout.strip())
+    if not 0 <= index < len(definitions):
+        raise RuntimeError("spear returned an invalid index")
+    return definitions[index]
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("paths", nargs="*", default=["."], help="files/directories (default: .)")
+    parser.add_argument("--location", action="store_true", help="print JSON location instead of opening Vim")
+    args = parser.parse_args(argv)
+    try:
+        definitions = read_definitions(args.paths)
+        if not definitions:
+            print("ov: no definitions found", file=sys.stderr)
+            return 1
+        selected = select_definition(definitions)
+        if selected is None:
+            return 0
+        if args.location:
+            print(json.dumps(selected))
+            return 0
+        return subprocess.call(["vim", f"+{selected['line']}", "--", selected["path"]])
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+        print(f"ov: {error}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

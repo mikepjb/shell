@@ -27,6 +27,18 @@
 --exclude=*.css.map
 --exclude=*.json
 
+# Zig: lightweight, line-oriented definitions (not semantic scope resolution).
+# Container rules precede constants; exclusive matches prevent duplicate tags.
+--langdef=Zig
+--map-Zig=+.zig
+--regex-Zig=/^[ \t]*(pub[ \t]+)?const[ \t]+([A-Za-z_][A-Za-z0-9_]*|@"([^"\\]|\\.)*")[ \t]*(:[ \t]*type[ \t]*)?=[ \t]*((extern|packed)[ \t]+)?struct[ \t({]/\2/s,struct,structs/x
+--regex-Zig=/^[ \t]*(pub[ \t]+)?const[ \t]+([A-Za-z_][A-Za-z0-9_]*|@"([^"\\]|\\.)*")[ \t]*(:[ \t]*type[ \t]*)?=[ \t]*enum[ \t({]/\2/e,enum,enums/x
+--regex-Zig=/^[ \t]*(pub[ \t]+)?const[ \t]+([A-Za-z_][A-Za-z0-9_]*|@"([^"\\]|\\.)*")[ \t]*(:[ \t]*type[ \t]*)?=[ \t]*((extern|packed)[ \t]+)?union[ \t({]/\2/u,union,unions/x
+--regex-Zig=/^[ \t]*(pub[ \t]+)?const[ \t]+([A-Za-z_][A-Za-z0-9_]*|@"([^"\\]|\\.)*")[ \t]*(:[ \t]*type[ \t]*)?=[ \t]*error[ \t{]/\2/E,error,error sets/x
+--regex-Zig=/^[ \t]*((pub|export|extern([ \t]+"[^"]*")?|inline|noinline|threadlocal)[ \t]+)*fn[ \t]+([A-Za-z_][A-Za-z0-9_]*|@"([^"\\]|\\.)*")[ \t]*\(/\4/f,function,functions/x
+--regex-Zig=/^[ \t]*((pub|export|extern([ \t]+"[^"]*")?|threadlocal)[ \t]+)*const[ \t]+([A-Za-z_][A-Za-z0-9_]*|@"([^"\\]|\\.)*")[ \t]*[:=]/\4/c,constant,constants/x
+--regex-Zig=/^[ \t]*((pub|export|extern([ \t]+"[^"]*")?|threadlocal)[ \t]+)*var[ \t]+([A-Za-z_][A-Za-z0-9_]*|@"([^"\\]|\\.)*")[ \t]*[:=]/\4/v,variable,variables/x
+
 # Language mapping
 --langmap=JavaScript:+.jsx
 --langmap=TypeScript:+.tsx
