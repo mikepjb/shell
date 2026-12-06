@@ -129,6 +129,7 @@ required_tools=(
 
     # media
     mpv # music player!
+    yt-dlp
 
     # lsps
     gopls
