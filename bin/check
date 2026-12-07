@@ -2,12 +2,14 @@
 #
 # With a file argument, lint that file (when supported) and run its tests.
 # Without an argument, lint the project and run its test suite.
+# In both cases, enforce the project's TODO limit.
 
 file=${1:-}
 filetype=
 tool=
 lint_status=0
 test_status=0
+todo_status=0
 lint_ran=0
 test_ran=0
 
@@ -44,6 +46,28 @@ run_lint() {
 run_test() {
     test_ran=1
     "$@" || test_status=$?
+}
+
+check_todos() {
+    local statuses
+
+    rg --line-number --with-filename --color never 'TODO' . | awk '
+        NR <= 12 { matches = matches $0 "\n" }
+        END {
+            if (NR > 12) {
+                printf "TODO count: %d (maximum 12)\n", NR
+                printf "%s", matches
+                exit 1
+            }
+        }
+    '
+    statuses=("${PIPESTATUS[@]}")
+
+    if (( statuses[0] > 1 )); then
+        todo_status=${statuses[0]}
+    else
+        todo_status=${statuses[1]}
+    fi
 }
 
 has_make_target() {
@@ -133,11 +157,17 @@ elif has_make_target test; then
     run_test make test
 fi
 
+check_todos
+
 printf '\n'
+report_result TODOs 1 "$todo_status"
 report_result Lint "$lint_ran" "$lint_status"
 report_result Tests "$test_ran" "$test_status"
 
 if (( lint_status != 0 )); then
     exit "$lint_status"
 fi
-exit "$test_status"
+if (( test_status != 0 )); then
+    exit "$test_status"
+fi
+exit "$todo_status"
