@@ -54,6 +54,7 @@ mkdir -p "$HOME"/.config/{clojure,ghostty,ctags}
 mkdir -p "$HOME"/.vim/{colors,spell}
 mkdir -p "$HOME/.vim/colors"
 mkdir -p "$HOME/.config/ghostty/themes"
+mkdir -p "$HOME/.termux"
 
 ln -sfv "$sconf/tmux.conf" "$HOME/.config/tmux/tmux.conf"
 ln -sfv "$sconf/user.edn" "$HOME/.config/clojure/deps.edn"
@@ -61,6 +62,7 @@ ln -sfv "$sconf/ghostty.conf" "$HOME/.config/ghostty/config"
 ln -sfv "$sconf/vimrc" "$HOME/.vimrc"
 ln -sfv "$sconf/ctags" "$HOME/.config/ctags/base.ctags"
 ln -sfv "$sconf/flow.vim" "$HOME/.vim/colors/flow.vim"
+ln -sfv "$sconf/termux-colors.properties" "$HOME/.termux/colors.properties"
 
 if [[ -f "$HOME/.notes/spell.utf-8.add" ]]; then
     ln -sfv "$HOME/.notes/spell.utf-8.add" "$HOME/.vim/spell/spell.utf-8.add"
