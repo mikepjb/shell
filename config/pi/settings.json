@@ -1,13 +1,14 @@
 {
-  "lastChangelogVersion": "1.3.0",
+  "lastChangelogVersion": "1.8.0",
   "theme": "carbonfox",
-  "defaultProvider": "openai-codex",
-  "defaultModel": "gpt-6-sol",
+  "defaultProvider": "openai",
+  "defaultModel": "gpt-6.2-sol",
   "defaultThinkingLevel": "high",
   "defaultProjectTrust": "ask",
   "enableInstallTelemetry": false,
   "showHardwareCursor": true,
   "packages": [
     "npm:pi-web-search"
-  ]
+  ],
+  "deviceId": "0d7d3a15-ab98-4d32-9e16-681d20607f64"
 }

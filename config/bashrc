@@ -14,6 +14,10 @@ export HISTCONTROL=ignoreboth
 export CDPATH=.:$HOME/src
 export EDITOR='vim'
 
+if [[ -z "$TERMUX__ROOTFS_DIR" ]] then
+    source "$TERMUX__ROOTFS_DIR/usr/etc/profile.d/bash_completion.sh"
+fi
+
 shopt -s histappend
 
 path_collection=(
@@ -32,6 +36,7 @@ path_collection=(
     "/usr/bin"
     "/usr/local/sbin"
     "$HOME/.cargo/bin" # Rust!
+    "/data/data/com.termux/files/usr/bin" # Termux / Android
 )
 
 join_array() { local IFS=':'; printf '%s' "$*"; }
@@ -41,7 +46,7 @@ if [[ $- == *i* && -z ${TMUX:-} && -z ${INSIDE_EMACS:-} ]] && command -v tmux >/
     exec tmux new-session -A -s x
 fi
 
-eval "$(fnm env --use-on-cd --shell bash)"
+[[ $(command -v fnm) ]] && eval "$(fnm env --use-on-cd --shell bash)"
 
 bind '"\C-g": "\C-a\C-kcd ~/src/\"$(ls ~/src | spear)\"\C-m"'
 bind '"\C-t": "\C-a\C-ktree -C | less -R\C-m"'

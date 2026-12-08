@@ -4,6 +4,7 @@ script_dir=$(dirname "$(realpath "${BASH_SOURCE[0]}")")
 shell_repo_root=$(realpath "$script_dir/..")
 sconf="$shell_repo_root/config"
 local_bin_dir="$HOME/.local/bin"
+local_tmp_dir="$HOME/.local/tmp"
 
 section() {
     printf '\033[34m%s\033[0m\n' "$1"
@@ -38,6 +39,7 @@ done
 section 'Symlinking configurations'
 
 mkdir -p "$local_bin_dir"
+mkdir -p "$local_tmp_dir"
 
 # Extensionless config files go to $HOME/.$filename
 for config_file in "$sconf/"*; do
