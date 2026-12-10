@@ -278,6 +278,29 @@ read -r -d '' snip_media << EOM
 }
 EOM
 
+read -r -d '' snip_plan << EOM
++----+----------+----------+----------+----------+
+|0400|          |          |          |          |
+|0500|          |          |          |          |
+|0600|          |          |          |          |
+|0700|          |          |          |          |
+|0800|          |          |          |          |
+|0900|          |          |          |          |
+|1000|          |          |          |          |
+|1100|          |          |          |          |
+|1200|          |          |          |          |
+|1300|          |          |          |          |
+|1400|          |          |          |          |
+|1500|          |          |          |          |
+|1600|          |          |          |          |
+|1700|          |          |          |          |
+|1800|          |          |          |          |
+|1900|          |          |          |          |
+|2000|          |          |          |          |
+|2100|          |          |          |          |
++----+----------+----------+----------+----------+
+EOM
+
 case "$1" in
     html) echo "$snip_html";;
     css) echo "$snip_css";;
@@ -287,6 +310,7 @@ case "$1" in
     htmx) echo "$snip_htmx";;
     core) echo "$snip_core";;
     user) echo "$snip_user";;
+    plan) echo "$snip_plan";;
     mit) echo "$snip_mit";;
     m) echo "$snip_media";;
     *) echo "No snip for '$1' was found";;

@@ -9,6 +9,5 @@
   "showHardwareCursor": true,
   "packages": [
     "npm:pi-web-search"
-  ],
-  "deviceId": "0d7d3a15-ab98-4d32-9e16-681d20607f64"
+  ]
 }
