@@ -14,9 +14,11 @@ export HISTCONTROL=ignoreboth
 export CDPATH=.:$HOME/src
 export EDITOR='vim'
 
-if [[ -z "$TERMUX__ROOTFS_DIR" ]] then
-    source "$TERMUX__ROOTFS_DIR/usr/etc/profile.d/bash_completion.sh"
-fi
+# if [ -z "$TERMUX__ROOTFS_DIR" ]; then
+#     source "$TERMUX__ROOTFS_DIR/usr/etc/profile.d/bash_completion.sh"
+# else
+    export TMPDIR=/tmp
+# fi
 
 shopt -s histappend
 
