@@ -64,11 +64,11 @@ running `vendor` again to replace it. Requires `curl`.
 
 ## Languages supported
 
-1. Go
+1. Zig (still learning but active primary language)
 2. Javascript/Typescript
 3. Python
 4. Bash (yes bash is considered a first-class language)
-5. Zig (learning, hoping to be the default)
+5. Go (actively used)
 6. Java (there is always a Java service somewhere)
 
 ### Retired Languages
