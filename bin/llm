@@ -2,27 +2,67 @@
 set -euo pipefail
 
 # Usage:
-#   llm [qwen|gemma]
+#   llm [qwen4|qwen|gemma]
 #
 # Examples:
-#   llm gemma
+#   llm
+#   llm qwen4
+#   LLM_GPU_LAYERS=8 llm
 #   LLM_MTP=0 llm gemma
 #   LLM_DRAFT_MAX=4 llm gemma
 #   LLM_CONTEXT=32768 llm gemma
 #
-# Requires: hf, recent Vulkan-enabled llama-server
-#
-# N.B: Gemma 12B > Qwen 3.5 9B, tends to use fewer tokens to answer a question
-# so ends up being faster in practice.
+# Requires: hf, llama.cpp v1.2.0+ with Vulkan (Linux) or Metal (macOS).
+# Qwen4 downloads ~36.24 GB, including its Engram table. Keep models on SSD.
 
-profile=${1:-${LLM_MODEL:-gemma}}
+profile=${1:-${LLM_MODEL:-qwen4}}
 models_dir=${LLM_MODELS_DIR:-"$HOME/models"}
 context=${LLM_CONTEXT:-16384}
 port=${LLM_PORT:-7777}
 draft_filename=""
+model_filename_extra=""
+gpu_layers=${LLM_GPU_LAYERS:-99}
+model_args=()
 mtp_args=()
 
 case "$profile" in
+    qwen4)
+        model_ref="qwen4-35b-a3b"
+        model_repo="unsloth/Qwen4-35B-A3B-GGUF"
+        model_filename="UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+        model_filename_extra="${model_filename/00001-of/00002-of}"
+
+        # Both GPUs share system memory. Keep the 11.52 GB Engram table
+        # off GPU; read rows from SSD on Linux to fit this 32 GB laptop.
+        model_args=(-ot per_layer_token_embd=CPU)
+        case "$(uname -s)" in
+            Darwin)
+                gpu_layers=${LLM_GPU_LAYERS:-all}
+                model_args+=(--lazy-mode off)
+                ;;
+            *)
+                gpu_layers=${LLM_GPU_LAYERS:-auto}
+                model_args+=(--fit on --lazy-mode on)
+                ;;
+        esac
+
+        # Qwen4 includes its MTP head; no separate draft download needed.
+        if [[ "${LLM_MTP:-1}" == "1" ]]; then
+            mtp_args=(
+                --spec-type draft-mtp
+                --spec-draft-n-max "${LLM_DRAFT_MAX:-2}"
+            )
+        fi
+
+        sampling_args=(
+            --temp 1.0
+            --top-p 0.95
+            --min-p 0.0
+            --top-k 20
+            --repeat-penalty 1.0
+            --presence-penalty 0.0
+        )
+        ;;
     qwen)
         model_ref="qwen35-2b"
         model_repo="unsloth/Qwen3.5-2B-GGUF"
@@ -53,7 +93,7 @@ case "$profile" in
         )
         ;;
     *)
-        echo "Unknown model: $profile (available: qwen, gemma)" >&2
+        echo "Unknown model: $profile (available: qwen4, qwen, gemma)" >&2
         exit 2
         ;;
 esac
@@ -86,10 +126,14 @@ download_file() {
 model_file="$model_dir/$model_filename"
 
 # Reuse an existing download from the original script's flat directory.
-if [[ -s "$models_dir/$model_filename" ]]; then
+if [[ -z "$model_filename_extra" && -s "$models_dir/$model_filename" ]]; then
     model_file="$models_dir/$model_filename"
 else
     download_file "$model_filename"
+fi
+
+if [[ -n "$model_filename_extra" ]]; then
+    download_file "$model_filename_extra"
 fi
 
 if [[ -n "$draft_filename" && "${LLM_MTP:-1}" == "1" ]]; then
@@ -107,13 +151,14 @@ args=(
     --alias "$model_ref"
     -m "$model_file"
     "${mtp_args[@]}"
+    "${model_args[@]}"
     --jinja
     --host 127.0.0.1
     --port "$port"
     -c "$context"
     --metrics
     --perf
-    -ngl 99
+    -ngl "$gpu_layers"
     -np 1
     --flash-attn on
     "${sampling_args[@]}"
