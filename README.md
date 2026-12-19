@@ -59,8 +59,9 @@ running `vendor` again to replace it. Requires `curl`.
 
 - Primarily Local LLMs are used for their speed to help a human programmer get
   unstuck, providing useful analysis & feedback via the `./bin/consult` script.
-- For agentic work, `pi` harness with Sol/GLM 5.3/Kimi K3 with minimal AGENTS.md
-  direction (post mid-2026 less is more it seems)
+- For agentic work, use a strong lead in `pi` and delegate reviewable slices
+  (at most 299 added + deleted lines each) to Luna, as described in the global
+  [agent instructions](config/AGENTS.md#plan-delegate-review).
 
 ## Languages supported
 

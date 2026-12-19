@@ -41,3 +41,35 @@
 
 - Always be specific about data type sizes, `u64` is better than `usize` which
   changes dependending on system architecture.
+
+## Plan, delegate, review
+
+- Split every task into independently reviewable slices before doing the work.
+  A small request is one slice; a read-only slice has no diff. Give each slice
+  an outcome, file scope, acceptance check, and any dependencies. Keep each
+  slice below 300 changed lines (additions plus deletions, including tests and
+  new files). Split by behavior, not by arbitrary line boundaries.
+- Delegate each slice to a Luna Pi subprocess. Keep the prompt scoped to the
+  slice, include relevant repo rules, and tell the child not to delegate or
+  commit. Use this command from the child's working directory:
+
+  ```sh
+  pi --model openai-codex/gpt-6-luna:low --print --no-session \
+    --no-context-files --no-skills --no-prompt-templates --no-extensions \
+    --no-mcp --no-approve --tools read,grep,find,ls,bash,edit,write -- "$slice_prompt"
+  ```
+
+  For read-only slices use `--tools read,grep,find,ls` instead. If Luna is
+  unavailable or the task requires local-only handling, do not delegate;
+  continue in slices yourself if permitted and report why.
+- Run writable workers outside the user's checkout: create a detached worktree
+  for each worker with `git worktree add --detach <path> <slice-base>`.
+  Run dependent slices in order and parallelize only independent ones. If the
+  worker cannot see needed uncommitted changes or isolation is not available,
+  ask a read-only worker for a patch instead of granting shared write access.
+- The lead reviews each diff against its slice baseline and checks the count
+  with `git diff --numstat <slice-base>`, accounting separately for untracked
+  files and flagging binary changes. Split and recheck oversized slices before
+  integrating. Review for correctness, run the relevant checks, and leave
+  existing user edits untouched. Report each slice's scope, line count, and
+  validation. Do not commit or push without authorization.
