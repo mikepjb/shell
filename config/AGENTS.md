@@ -42,3 +42,6 @@
 - Always be specific about data type sizes, `u64` is better than `usize` which
   changes dependending on system architecture.
 
+- Do not add to the README.md or documentation unless you are told to do so or
+  unless the changes you've made have invalidated current documentation in the
+  codebase.
