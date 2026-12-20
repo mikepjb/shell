@@ -13,26 +13,14 @@ section() {
 # ------------------------------------------------------------------------------
 section 'Symlinking agent configuration'
 
-# Link only managed Pi config; keep auth.json, sessions, and other local state
-# untouched.
-mkdir -p "$HOME/.pi/agent/extensions"
-mkdir -p "$HOME/.pi/agent/skills"
-mkdir -p "$HOME/.pi/agent/themes"
+mkdir -p "$HOME/.config/crush"
 
-ln -sfv "$sconf/AGENTS.md" "$HOME/.pi/agent/AGENTS.md"
-ln -sfnv "$sconf/pi/settings.json" "$HOME/.pi/agent/settings.json"
-ln -sfnv "$sconf/pi/keybindings.json" "$HOME/.pi/agent/keybindings.json"
-ln -sfnv "$sconf/pi/presets.json" "$HOME/.pi/agent/presets.json"
-ln -sfnv "$sconf/pi/extensions/presets.ts" "$HOME/.pi/agent/extensions/presets.ts"
-ln -sfnv "$sconf/pi/extensions/statusline.ts" "$HOME/.pi/agent/extensions/statusline.ts"
-ln -sfnv "$sconf/pi/extensions/hardware-cursor.ts" "$HOME/.pi/agent/extensions/hardware-cursor.ts"
-ln -sfnv "$sconf/pi/extensions/save-history.ts" "$HOME/.pi/agent/extensions/save-history.ts"
-ln -sfnv "$sconf/pi/themes/carbonfox.json" "$HOME/.pi/agent/themes/carbonfox.json"
+ln -sfv "$sconf/AGENTS.md" "$HOME/.config/crush/AGENTS.md"
 
 for skill_dir in "$sconf/skills/"*/; do
     [ -d "$skill_dir" ] || continue
     skill_name=$(basename "$skill_dir")
-    ln -sfnv "$skill_dir" "$HOME/.pi/agent/skills/$skill_name"
+    ln -sfnv "$skill_dir" "$HOME/.config/crush/skills/$skill_name"
 done
 
 # ------------------------------------------------------------------------------

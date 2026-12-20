@@ -40,84 +40,13 @@ if [[ $profile == restricted ]]; then
     done
 fi
 
-# Machine-local providers (ollama, lmstudio, llamacpp, ...) live outside the
-# dotfiles repo. Example:
-#
-#   provider add ollama --type ollama --base-url http://127.0.0.1:11434
-local_sh="$HOME/.config/crush/local.sh"
-if [[ -f $local_sh ]]; then
-    source "$local_sh"
+if [[ -eq "$(cat /etc/hostname)" "mikepjb-laptop" ]]; then
+    model large hyper/deepseek-v4.1-flash-1214
+    model small hyper/qwen4-35b-a3b
+else
+    model large openai/gpt-6.2-sol --reasoning-effort high
+    model small openai/gpt-6-luna --reasoning-effort high
 fi
-
-# Model slots. A model profile picks the pair; "default" follows the machine
-# profile (Hyper slots on full, ChatGPT/OpenAI slots on restricted). Pick one
-# for a single session with CRUSH_MODEL_PROFILE=<name> crush, or persist one
-# in ~/.config/crush/model-profile (the cmodel shell function does this).
-# The TUI can also switch models mid-session; that choice wins while it runs.
-model_profile=${CRUSH_MODEL_PROFILE:-}
-if [[ -z $model_profile && -f "$HOME/.config/crush/model-profile" ]]; then
-    model_profile=$(<"$HOME/.config/crush/model-profile")
-fi
-
-# Hyper-backed combos need the full machine profile: the restricted one
-# disables the Hyper provider, so those models would fail to resolve.
-case $model_profile in
-    qwen | glm | glm-flash | deepseek)
-        if [[ $profile != full ]]; then
-            printf 'crushrc: model profile "%s" needs the full machine profile\n' \
-                "$model_profile" >&2
-            exit 1
-        fi
-        ;;
-esac
-
-case $model_profile in
-    '' | default)
-        if [[ $profile == full ]]; then
-            model large hyper/prism
-            small_model=hyper/prism-flash
-        else
-            model large openai/gpt-6.1-sol
-            small_model=openai/gpt-6-luna
-            small_effort=low
-        fi
-        ;;
-    qwen)
-        model large hyper/qwen4-max
-        small_model=hyper/qwen3.8-flash
-        ;;
-    glm)
-        model large hyper/glm-5.4
-        small_model=hyper/glm-5.3-flash
-        ;;
-    glm-flash)
-        model large hyper/glm-5.3-flash
-        small_model=hyper/glm-5.3-flash
-        ;;
-    deepseek)
-        model large hyper/deepseek-v4.1-flash-1214
-        small_model=hyper/deepseek-v4.1-flash-1017-economy
-        ;;
-    luna)
-        model large openai/gpt-6.1-sol
-        small_model=openai/gpt-6-luna
-        small_effort=low
-        ;;
-    *)
-        printf 'crushrc: unknown model profile: %s\n' "$model_profile" >&2
-        exit 1
-        ;;
-esac
-
-small_args=("$small_model")
-if [[ -n ${small_effort:-} ]]; then
-    small_args+=(--reasoning-effort "$small_effort")
-fi
-model small "${small_args[@]}"
-
-# Delegated slices (crush-worker) read the worker model from these.
-export CRUSH_SMALL_MODEL="$small_model"
-export CRUSH_SMALL_EFFORT="${small_effort:-}"
 
 # Global instructions and skills (both linked by reload).
 option global-context-path "$HOME/.config/crush/AGENTS.md"
