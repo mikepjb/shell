@@ -1,0 +1,10 @@
+provider: openai
+model: gpt-6.2-sol
+context_exchanges: 128
+providers:
+    hyper:
+        base_url: https://hyper.charm.land/v1
+    llamacpp:
+        base_url: http://127.0.0.1:7777/v1
+    openai:
+        base_url: https://api.openai.com/v1
