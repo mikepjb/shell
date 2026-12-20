@@ -42,12 +42,6 @@ purpose.
 5. Go (actively used)
 6. Java (there is always a Java service somewhere)
 
-### Retired Languages
-
-- Clojure (7 years) - lisps in general have very sharp trade offs, they tend to
-  be extremely good for some things and extremely poor for others.
-- Ruby (5 years) - python is a more useful scripting language.
-
 ## Navigation
 
 - `go` or `gO` give you a fuzzy selection for function/struct/type definitions
