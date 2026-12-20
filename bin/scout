@@ -1,0 +1,544 @@
+#!/usr/bin/env python3
+"""Scan configured repos for open PRs, merges, releases and new authors."""
+
+import argparse
+import gzip
+import json
+import os
+import re
+import subprocess
+import sys
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import urlparse
+from urllib.request import Request, urlopen
+
+LIST_NAMES = ("work", "personal")
+GITHUB_HOST = "github.com"
+CODEBERG_HOST = "codeberg.org"
+PR_FIELDS = "number,title,author,isDraft,reviewDecision,createdAt,updatedAt,mergedAt,url,baseRefName"
+RELEASE_FIELDS = "tagName,name,publishedAt,isPrerelease"
+MERGED_LIMIT = 50
+OPEN_LIMIT = 100
+RELEASE_LIMIT = 30
+STATE_LIMIT = 200
+HTTP_TIMEOUT_S = 90
+
+
+class ScoutError(RuntimeError):
+    pass
+
+
+def repos_file() -> Path:
+    default = Path.home() / ".notes" / "agents" / "scout-repos.json"
+    return Path(os.environ.get("SCOUT_REPOS_FILE", str(default)))
+
+
+def state_path() -> Path:
+    xdg_data = os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share"))
+    state_dir = Path(os.environ.get("SCOUT_STATE_DIR", str(Path(xdg_data) / "scout")))
+    return state_dir / "state.json"
+
+
+def run_gh(arguments: list[str]) -> str:
+    try:
+        result = subprocess.run(
+            ["gh", *arguments], capture_output=True, text=True, check=False
+        )
+    except FileNotFoundError as exc:
+        raise ScoutError("gh CLI not found on PATH") from exc
+    if result.returncode != 0:
+        detail = result.stderr.strip() or result.stdout.strip() or "unknown error"
+        raise ScoutError(detail)
+    return result.stdout
+
+
+def check_gh_auth() -> None:
+    try:
+        run_gh(["auth", "status", "--active"])
+    except ScoutError as exc:
+        raise ScoutError(f"gh is not authenticated; run `gh auth login` ({exc})") from exc
+
+
+def current_login() -> str | None:
+    try:
+        return run_gh(["api", "user", "--jq", ".login"]).strip() or None
+    except ScoutError:
+        return None
+
+
+def parse_repo_ref(raw: str) -> dict:
+    text = raw.strip()
+    link_match = re.match(r"^\[[^\]]*\]\(([^)]+)\)$", text)
+    if link_match:
+        text = link_match.group(1)
+    text = text.strip().strip("`").strip()
+    if not text:
+        raise ValueError("empty repo reference")
+    if "://" in text:
+        parsed = urlparse(text)
+        host = parsed.netloc.split("@")[-1].lower()
+        path_parts = [part for part in parsed.path.split("/") if part]
+    else:
+        parts = text.split("/")
+        if len(parts) == 2:
+            host, path_parts = GITHUB_HOST, parts
+        elif len(parts) >= 3:
+            host, path_parts = parts[0].lower(), parts[1:]
+        else:
+            raise ValueError(f"cannot parse repo reference: {raw}")
+    if host.startswith("www."):
+        host = host.removeprefix("www.")
+    if len(path_parts) < 2:
+        raise ValueError(f"missing owner/repo: {raw}")
+    owner = path_parts[0]
+    name = path_parts[1]
+    if name.endswith(".git"):
+        name = name[: -len(".git")]
+    provider = {GITHUB_HOST: "github", CODEBERG_HOST: "codeberg"}.get(host, "unsupported")
+    return {
+        "host": host,
+        "owner": owner,
+        "name": name,
+        "slug": f"{owner}/{name}",
+        "id": f"{host}/{owner}/{name}",
+        "url": f"https://{host}/{owner}/{name}",
+        "provider": provider,
+    }
+
+
+def load_repo_lists() -> dict[str, list[dict]]:
+    path = repos_file()
+    lists: dict[str, list[dict]] = {name: [] for name in LIST_NAMES}
+    if not path.is_file():
+        return lists
+    try:
+        payload = json.loads(path.read_text())
+    except (json.JSONDecodeError, OSError) as exc:
+        raise ScoutError(f"{path}: invalid JSON: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise ScoutError(f"{path}: expected an object with work and personal lists")
+    seen: set[str] = set()
+    for list_name in LIST_NAMES:
+        raw_entries = payload.get(list_name) or []
+        if not isinstance(raw_entries, list):
+            raise ScoutError(f"{path}: {list_name} must be a list")
+        for index, raw in enumerate(raw_entries):
+            if not isinstance(raw, str):
+                raise ScoutError(f"{path}: {list_name}[{index}] must be a string")
+            try:
+                entry = parse_repo_ref(raw)
+            except ValueError as exc:
+                raise ScoutError(f"{path}: {list_name}[{index}]: {exc}") from exc
+            if entry["id"] not in seen:
+                seen.add(entry["id"])
+                lists[list_name].append(entry)
+    return lists
+
+
+def load_state() -> dict:
+    path = state_path()
+    if not path.is_file():
+        return {"repos": {}}
+    try:
+        state = json.loads(path.read_text())
+    except (json.JSONDecodeError, OSError):
+        return {"repos": {}}
+    if not isinstance(state, dict) or not isinstance(state.get("repos"), dict):
+        return {"repos": {}}
+    return state
+
+
+def save_state(state: dict) -> None:
+    path = state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(".tmp")
+    tmp_path.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
+    tmp_path.replace(path)
+
+
+def gh_json_list(repo: str, arguments: list[str]) -> list[dict]:
+    json_fields = PR_FIELDS if arguments[0] == "pr" else RELEASE_FIELDS
+    output = run_gh([*arguments, "--json", json_fields])
+    try:
+        payload = json.loads(output)
+    except json.JSONDecodeError as exc:
+        raise ScoutError(f"unexpected gh output for {repo}: {exc}") from exc
+    if not isinstance(payload, list):
+        raise ScoutError(f"unexpected gh output for {repo}")
+    return payload
+
+
+def codeberg_get(entry: dict, path: str, allow_404: bool = False) -> list:
+    url = f"https://{entry['host']}/api/v1/repos/{entry['slug']}{path}"
+    headers = {"Accept": "application/json", "User-Agent": "scout", "Accept-Encoding": "gzip"}
+    token = os.environ.get("SCOUT_CODEBERG_TOKEN")
+    if token:
+        headers["Authorization"] = f"token {token}"
+    request = Request(url, headers=headers)
+    try:
+        with urlopen(request, timeout=HTTP_TIMEOUT_S) as response:
+            body = response.read()
+            if response.headers.get("Content-Encoding") == "gzip":
+                body = gzip.decompress(body)
+            payload = json.loads(body.decode())
+    except HTTPError as exc:
+        if allow_404 and exc.code == 404:
+            return []
+        raise ScoutError(f"HTTP {exc.code} for {entry['id']}") from exc
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ScoutError(f"request failed for {entry['id']}: {exc}") from exc
+    if not isinstance(payload, list):
+        raise ScoutError(f"unexpected response for {entry['id']}")
+    return payload
+
+
+def normalize_json_date(value: object) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def format_date_time(value: object) -> str | None:
+    parsed = normalize_json_date(value)
+    return parsed.isoformat().replace("+00:00", "Z") if parsed else None
+
+
+def github_pr(pr: dict) -> dict:
+    return {
+        "number": pr.get("number"),
+        "title": pr.get("title") or "",
+        "author": pr.get("author") or {},
+        "isDraft": bool(pr.get("isDraft")),
+        "reviewDecision": pr.get("reviewDecision") or "",
+        "createdAt": format_date_time(pr.get("createdAt")),
+        "updatedAt": format_date_time(pr.get("updatedAt")),
+        "mergedAt": format_date_time(pr.get("mergedAt")),
+        "url": pr.get("url") or "",
+    }
+
+
+def codeberg_pr(pr: dict) -> dict:
+    author = pr.get("user") or {}
+    return {
+        "number": pr.get("number"),
+        "title": pr.get("title") or "",
+        "author": {"login": author.get("login") or "ghost"},
+        "isDraft": bool(pr.get("draft")),
+        "reviewDecision": "",
+        "createdAt": format_date_time(pr.get("created_at")),
+        "updatedAt": format_date_time(pr.get("updated_at")),
+        "mergedAt": format_date_time(pr.get("merged_at")),
+        "url": pr.get("html_url") or "",
+    }
+
+
+def fetch_open_prs(entry: dict) -> list[dict]:
+    if entry["provider"] == "github":
+        arguments = [
+            "pr", "list", "--repo", entry["slug"], "--state", "open",
+            "--limit", str(OPEN_LIMIT),
+        ]
+        return [github_pr(pr) for pr in gh_json_list(entry["id"], arguments)]
+    if entry["provider"] == "codeberg":
+        payload = codeberg_get(entry, f"/pulls?state=open&limit={OPEN_LIMIT}")
+        return [codeberg_pr(pr) for pr in payload]
+    raise ScoutError(f"unsupported host: {entry['host']}")
+
+
+def fetch_merged_prs(entry: dict, since_date: date) -> list[dict]:
+    if entry["provider"] == "github":
+        arguments = [
+            "pr", "list", "--repo", entry["slug"], "--state", "merged",
+            "--search", f"merged:>={since_date.isoformat()}", "--limit", str(MERGED_LIMIT),
+        ]
+        return [github_pr(pr) for pr in gh_json_list(entry["id"], arguments)]
+    if entry["provider"] == "codeberg":
+        payload = codeberg_get(
+            entry, f"/pulls?state=closed&limit={MERGED_LIMIT}&sort=recentupdate"
+        )
+        merged = []
+        for pr in payload:
+            merged_at = normalize_json_date(pr.get("merged_at"))
+            if pr.get("merged") and merged_at and merged_at.date() >= since_date:
+                merged.append(codeberg_pr(pr))
+        return merged
+    raise ScoutError(f"unsupported host: {entry['host']}")
+
+
+def fetch_releases(entry: dict, since_date: date) -> list[dict]:
+    if entry["provider"] == "github":
+        arguments = [
+            "release", "list", "--repo", entry["slug"], "--exclude-drafts",
+            "--limit", str(RELEASE_LIMIT), "--order", "desc",
+        ]
+        releases = []
+        for release in gh_json_list(entry["id"], arguments):
+            published = normalize_json_date(release.get("publishedAt"))
+            if published and published.date() >= since_date:
+                releases.append({
+                    "tagName": release.get("tagName"),
+                    "name": release.get("name") or release.get("tagName"),
+                    "publishedAt": format_date_time(release.get("publishedAt")),
+                    "isPrerelease": bool(release.get("isPrerelease")),
+                })
+        return releases
+    if entry["provider"] == "codeberg":
+        payload = codeberg_get(entry, f"/releases?limit={RELEASE_LIMIT}", allow_404=True)
+        releases = []
+        for release in payload:
+            published = normalize_json_date(release.get("published_at"))
+            if release.get("draft") or not published or published.date() < since_date:
+                continue
+            releases.append({
+                "tagName": release.get("tag_name"),
+                "name": release.get("name") or release.get("tag_name"),
+                "publishedAt": format_date_time(release.get("published_at")),
+                "isPrerelease": bool(release.get("prerelease")),
+            })
+        return releases
+    raise ScoutError(f"unsupported host: {entry['host']}")
+
+
+def since_for_repo(state_repo: dict, lookback_days: int, now: datetime) -> date:
+    floor = (now - timedelta(days=lookback_days)).date()
+    scanned_at = normalize_json_date(state_repo.get("last_scan"))
+    if scanned_at is None:
+        return floor
+    return max(floor, scanned_at.date())
+
+
+def pr_author(pr: dict) -> str:
+    author = pr.get("author") or {}
+    return str(author.get("login") or "ghost")
+
+
+def trim_seen(values: list, additions: list) -> list:
+    merged = list(dict.fromkeys([*values, *additions]))
+    return merged[-STATE_LIMIT:]
+
+
+def scan_repo(
+    entry: dict, state_repo: dict, lookback_days: int, now: datetime, me: str | None
+) -> tuple[dict, dict]:
+    had_state = bool(state_repo)
+    known_authors = set(state_repo.get("known_authors", []))
+    since_date = since_for_repo(state_repo, lookback_days, now)
+    errors: list[str] = []
+    open_prs: list[dict] = []
+    merged_prs: list[dict] = []
+    releases: list[dict] = []
+
+    try:
+        open_prs = fetch_open_prs(entry)
+    except ScoutError as exc:
+        errors.append(f"open PRs: {exc}")
+    try:
+        merged_fetched = fetch_merged_prs(entry, since_date)
+        seen_merged = set(state_repo.get("seen_merged_prs", []))
+        merged_prs = [pr for pr in merged_fetched if pr.get("number") not in seen_merged]
+    except ScoutError as exc:
+        errors.append(f"merged PRs: {exc}")
+    try:
+        releases_fetched = fetch_releases(entry, since_date)
+        seen_releases = set(state_repo.get("seen_releases", []))
+        releases = [rel for rel in releases_fetched if rel.get("tagName") not in seen_releases]
+    except ScoutError as exc:
+        errors.append(f"releases: {exc}")
+
+    observed_authors = {pr_author(pr) for pr in [*open_prs, *merged_prs]}
+    observed_authors.discard("ghost")
+    if me:
+        observed_authors.discard(me)
+    new_authors = sorted(observed_authors - known_authors) if had_state else []
+
+    result = {
+        "repo": entry["id"],
+        "url": entry["url"],
+        "since": since_date.isoformat(),
+        "open_prs": open_prs,
+        "merged_prs": merged_prs,
+        "releases": releases,
+        "new_authors": new_authors,
+        "errors": errors,
+    }
+    new_state = {
+        "known_authors": sorted(known_authors | observed_authors),
+        "seen_merged_prs": trim_seen(
+            list(state_repo.get("seen_merged_prs", [])),
+            [pr.get("number") for pr in merged_prs if pr.get("number") is not None],
+        ),
+        "seen_releases": trim_seen(
+            list(state_repo.get("seen_releases", [])),
+            [release.get("tagName") for release in releases if release.get("tagName")],
+        ),
+        "last_scan": now.isoformat(),
+    }
+    return result, new_state
+
+
+def scan_all(args: argparse.Namespace) -> tuple[dict, int]:
+    repo_lists = load_repo_lists()
+    selected = LIST_NAMES if args.list == "all" else (args.list,)
+    selected_lists = {name: repo_lists.get(name, []) for name in selected}
+    entries = [entry for entries in selected_lists.values() for entry in entries]
+    if not entries:
+        print(f"scout: no repos configured in {repos_file()}", file=sys.stderr)
+        return {}, 2
+
+    github_entries = [entry for entry in entries if entry["provider"] == "github"]
+    github_error: str | None = None
+    if github_entries:
+        try:
+            check_gh_auth()
+        except ScoutError as exc:
+            github_error = str(exc)
+    me = current_login() if github_entries and not github_error else None
+
+    state = load_state()
+    now = datetime.now(timezone.utc)
+    report = {
+        "generated_at": now.isoformat(),
+        "me": me,
+        "repos_file": str(repos_file()),
+        "lists": {},
+    }
+    exit_code = 0
+    for list_name, list_entries in selected_lists.items():
+        results = []
+        for entry in list_entries:
+            state_repo = state["repos"].get(entry["id"], {})
+            if entry["provider"] == "github" and github_error:
+                since_date = since_for_repo(state_repo, args.lookback_days, now)
+                result = {
+                    "repo": entry["id"],
+                    "url": entry["url"],
+                    "since": since_date.isoformat(),
+                    "open_prs": [],
+                    "merged_prs": [],
+                    "releases": [],
+                    "new_authors": [],
+                    "errors": [github_error],
+                }
+                results.append(result)
+                exit_code = 1
+                continue
+            result, new_state = scan_repo(entry, state_repo, args.lookback_days, now, me)
+            results.append(result)
+            if result["errors"]:
+                exit_code = 1
+                for error in result["errors"]:
+                    print(f"scout: {entry['id']}: {error}", file=sys.stderr)
+            else:
+                state["repos"][entry["id"]] = new_state
+        report["lists"][list_name] = results
+    save_state(state)
+    return report, exit_code
+
+
+def format_pr(
+    pr: dict, new_authors: set[str], me: str | None, date_field: str, merged: bool = False
+) -> str:
+    author = pr_author(pr)
+    author_label = f"@{author}"
+    if author == me:
+        author_label += " (you)"
+    elif author in new_authors:
+        author_label += " (new contributor)"
+    label = ""
+    if not merged:
+        label = "DRAFT " if pr.get("isDraft") else "READY "
+        review = pr.get("reviewDecision")
+        if review:
+            label += f"[{review}] "
+    date_text = str(pr.get(date_field) or "")[:10]
+    return (
+        f"- {label}#{pr.get('number')} {pr.get('title')} - {author_label}"
+        f" - {date_text} - {pr.get('url')}"
+    )
+
+
+def render_repo_markdown(result: dict, me: str | None) -> list[str]:
+    lines = ["", f"### {result['repo']}"]
+    new_authors = set(result["new_authors"])
+    if result["open_prs"]:
+        lines.append("Open PRs:")
+        for pr in result["open_prs"]:
+            lines.append(format_pr(pr, new_authors, me, "updatedAt"))
+    if result["merged_prs"]:
+        lines.append(f"Merged since {result['since']}:")
+        for pr in result["merged_prs"]:
+            lines.append(format_pr(pr, new_authors, me, "mergedAt", merged=True))
+    if result["releases"]:
+        lines.append(f"Releases since {result['since']}:")
+        for release in result["releases"]:
+            tag = release.get("tagName")
+            name = release.get("name") or tag
+            published = str(release.get("publishedAt") or "")[:10]
+            prerelease = " (prerelease)" if release.get("isPrerelease") else ""
+            lines.append(f"- {tag} {name}{prerelease} - {published}")
+    for error in result["errors"]:
+        lines.append(f"Error: {error}")
+    return lines
+
+
+def render_markdown(report: dict) -> str:
+    me = report.get("me")
+    day = str(report["generated_at"])[:10]
+    lines = [f"# Scout - {day}"]
+    attention = []
+    for list_name, results in report["lists"].items():
+        for result in results:
+            for author in result["new_authors"]:
+                attention.append(f"- @{author} is new on {result['repo']} ({list_name})")
+    if attention:
+        lines.extend(["", "## New contributors", *attention])
+    for list_name, results in report["lists"].items():
+        lines.extend(["", f"## {list_name}"])
+        if not results:
+            lines.append("No repos configured.")
+            continue
+        quiet = []
+        for result in results:
+            if not any(result[key] for key in ("open_prs", "merged_prs", "releases", "errors")):
+                quiet.append(result["repo"])
+                continue
+            lines.extend(render_repo_markdown(result, me))
+        if quiet:
+            lines.extend(["", f"No activity: {', '.join(quiet)}"])
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Scan configured repos for activity.")
+    parser.add_argument("--list", choices=("all", *LIST_NAMES), default="all")
+    parser.add_argument("--lookback-days", type=int, default=7)
+    parser.add_argument("--json", action="store_true", help="emit JSON instead of markdown")
+    return parser
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    try:
+        report, exit_code = scan_all(args)
+    except ScoutError as exc:
+        print(f"scout: {exc}", file=sys.stderr)
+        return 2
+    if not report:
+        return exit_code
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print(render_markdown(report), end="")
+    return exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

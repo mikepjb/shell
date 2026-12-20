@@ -1,0 +1,453 @@
+#!/usr/bin/env python3
+"""Read-only Slack client for search, channels, history, and threads."""
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.request import Request, urlopen
+
+HTTP_TIMEOUT_S = 25
+DEFAULT_API_URL = "https://slack.com/api"
+TOKEN_FILE = Path.home() / ".config" / "slack" / "token"
+CHANNEL_ID_RE = re.compile(r"^[CDGW][A-Z0-9]{6,}$")
+
+
+class SlackError(RuntimeError):
+    pass
+
+
+def load_token() -> str:
+    for name in ("SLACK_TOKEN", "SLACK_USER_TOKEN", "SLACK_BOT_TOKEN"):
+        value = os.environ.get(name, "").strip()
+        if value:
+            return value
+    if TOKEN_FILE.is_file():
+        value = TOKEN_FILE.read_text().strip()
+        if value:
+            return value
+    raise SlackError(
+        "no Slack token; set SLACK_TOKEN (or SLACK_USER_TOKEN/SLACK_BOT_TOKEN) "
+        f"or write it to {TOKEN_FILE}"
+    )
+
+
+def api_get(method: str, params: dict, token: str) -> dict:
+    base = os.environ.get("SLACK_API_URL", DEFAULT_API_URL).rstrip("/")
+    query = urlencode({key: value for key, value in params.items() if value is not None})
+    url = f"{base}/{method}" + (f"?{query}" if query else "")
+    request = Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+            "User-Agent": "slack-read/1.0",
+        },
+    )
+    try:
+        with urlopen(request, timeout=HTTP_TIMEOUT_S) as response:
+            payload = json.loads(response.read().decode())
+    except HTTPError as exc:
+        raise SlackError(f"Slack HTTP {exc.code} for {method}") from exc
+    except (OSError, json.JSONDecodeError) as exc:
+        raise SlackError(f"Slack request failed for {method}: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise SlackError(f"unexpected Slack response for {method}")
+    if not payload.get("ok"):
+        raise SlackError(f"{method}: {payload.get('error', 'unknown error')}")
+    return payload
+
+
+def ts_datetime(ts: object) -> datetime | None:
+    try:
+        seconds = float(str(ts))
+    except ValueError:
+        return None
+    return datetime.fromtimestamp(seconds, tz=timezone.utc).astimezone()
+
+
+def format_ts(ts: object) -> str:
+    parsed = ts_datetime(ts)
+    return parsed.strftime("%Y-%m-%d %H:%M") if parsed else str(ts)
+
+
+def parse_since(value: str | None) -> str | None:
+    if not value:
+        return None
+    match = re.fullmatch(r"(\d+)([smhdw])", value.strip().lower())
+    if match:
+        amount = int(match.group(1))
+        unit_seconds = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}[match.group(2)]
+        return str(time.time() - amount * unit_seconds)
+    text = value.strip()
+    try:
+        return str(float(text))
+    except ValueError:
+        pass
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise SlackError(f"invalid --since value: {value}") from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return str(parsed.timestamp())
+
+
+def user_name(user_id: str, token: str, cache: dict[str, str]) -> str:
+    if not user_id:
+        return "unknown"
+    if user_id in cache:
+        return cache[user_id]
+    try:
+        payload = api_get("users.info", {"user": user_id}, token)
+    except SlackError:
+        cache[user_id] = user_id
+        return user_id
+    user = payload.get("user") or {}
+    profile = user.get("profile") or {}
+    name = (
+        profile.get("display_name")
+        or profile.get("real_name")
+        or user.get("real_name")
+        or user.get("name")
+        or user_id
+    )
+    cache[user_id] = name
+    return name
+
+
+def normalize_message(
+    message: dict,
+    channel_id: str,
+    channel_name: str,
+    token: str,
+    users: dict[str, str],
+    permalink: str | None = None,
+) -> dict:
+    user_id = str(message.get("user") or message.get("bot_id") or "")
+    user = str(message.get("username") or user_name(user_id, token, users))
+    ts = str(message.get("ts") or "")
+    parsed = ts_datetime(ts)
+    normalized = {
+        "ts": ts,
+        "datetime": parsed.isoformat().replace("+00:00", "Z") if parsed else None,
+        "user_id": user_id,
+        "user": user,
+        "channel_id": channel_id,
+        "channel": channel_name,
+        "text": str(message.get("text") or ""),
+        "thread_ts": message.get("thread_ts"),
+        "permalink": permalink or message.get("permalink"),
+    }
+    if message.get("subtype"):
+        normalized["subtype"] = message["subtype"]
+    if message.get("reply_count") is not None:
+        normalized["reply_count"] = message["reply_count"]
+    return normalized
+
+
+def list_conversations(token: str, types: str, limit: int = 0) -> list[dict]:
+    conversations = []
+    cursor = None
+    while True:
+        params = {"types": types, "limit": 200, "exclude_archived": "false"}
+        if cursor:
+            params["cursor"] = cursor
+        payload = api_get("conversations.list", params, token)
+        conversations.extend(
+            item for item in payload.get("channels", []) if isinstance(item, dict)
+        )
+        if limit > 0 and len(conversations) >= limit:
+            return conversations[:limit]
+        cursor = (payload.get("response_metadata") or {}).get("next_cursor")
+        if not cursor:
+            return conversations
+
+
+def resolve_channel(value: str, token: str) -> tuple[str, str]:
+    candidate = value.strip().lstrip("#")
+    if CHANNEL_ID_RE.match(candidate):
+        return candidate, candidate
+    conversations = list_conversations(
+        token, "public_channel,private_channel,mpim,im"
+    )
+    exact = [
+        item for item in conversations
+        if item.get("name") == candidate or item.get("id") == candidate
+    ]
+    if len(exact) == 1:
+        return str(exact[0].get("id")), str(exact[0].get("name") or candidate)
+    partial = [
+        item for item in conversations
+        if candidate.lower() in str(item.get("name") or "").lower()
+    ]
+    if len(partial) == 1:
+        return str(partial[0].get("id")), str(partial[0].get("name") or candidate)
+    if partial:
+        names = ", ".join(f"#{item.get('name')}" for item in partial[:8])
+        raise SlackError(f"ambiguous channel {value!r}; matches: {names}")
+    raise SlackError(f"channel not found: {value}")
+
+
+def normalize_channel(item: dict) -> dict:
+    purpose = (item.get("purpose") or {}).get("value") or ""
+    return {
+        "id": item.get("id"),
+        "name": item.get("name"),
+        "is_private": bool(item.get("is_private") or item.get("is_group")),
+        "is_archived": bool(item.get("is_archived")),
+        "is_mpim": bool(item.get("is_mpim")),
+        "is_im": bool(item.get("is_im")),
+        "num_members": item.get("num_members"),
+        "created": item.get("created"),
+        "purpose": purpose,
+    }
+
+
+def cmd_whoami(args: argparse.Namespace) -> int:
+    payload = api_get("auth.test", {}, load_token())
+    identity = {
+        "user": payload.get("user"),
+        "user_id": payload.get("user_id"),
+        "team": payload.get("team"),
+        "team_id": payload.get("team_id"),
+        "url": payload.get("url"),
+    }
+    if args.json:
+        print(json.dumps(identity, indent=2, sort_keys=True))
+    else:
+        print(
+            f"{identity['user']} ({identity['user_id']}) @ "
+            f"{identity['team']} ({identity['team_id']}) - {identity['url']}"
+        )
+    return 0
+
+
+def cmd_channels(args: argparse.Namespace) -> int:
+    token = load_token()
+    types = "public_channel,private_channel"
+    if args.include_dms:
+        types += ",mpim,im"
+    conversations = list_conversations(token, types, args.limit)
+    query = (args.query or "").strip().lower()
+    channels = [normalize_channel(item) for item in conversations]
+    if query:
+        channels = [
+            channel for channel in channels
+            if query in str(channel.get("name") or "").lower()
+            or query in channel["purpose"].lower()
+        ]
+    channels.sort(key=lambda channel: str(channel.get("name") or ""))
+    if args.json:
+        print(json.dumps(channels, indent=2, sort_keys=True))
+        return 0
+    for channel in channels:
+        flags = []
+        if channel["is_private"]:
+            flags.append("private")
+        if channel["is_archived"]:
+            flags.append("archived")
+        if channel["is_im"]:
+            flags.append("dm")
+        if channel["is_mpim"]:
+            flags.append("group-dm")
+        suffix = f" [{', '.join(flags)}]" if flags else ""
+        purpose = f" - {channel['purpose'][:80]}" if channel["purpose"] else ""
+        members = channel.get("num_members")
+        member_text = f" - {members} members" if members is not None else ""
+        print(f"- #{channel['name']} ({channel['id']}){suffix}{member_text}{purpose}")
+    return 0
+
+
+def cmd_search(args: argparse.Namespace) -> int:
+    token = load_token()
+    payload = api_get(
+        "search.messages",
+        {"query": args.query, "count": args.limit, "sort": args.sort},
+        token,
+    )
+    matches = (payload.get("messages") or {}).get("matches") or []
+    users: dict[str, str] = {}
+    messages = []
+    for match in matches:
+        channel_info = match.get("channel") or {}
+        channel_id = str(channel_info.get("id") or "")
+        channel_name = str(channel_info.get("name") or channel_id)
+        messages.append(
+            normalize_message(
+                match, channel_id, channel_name, token, users, match.get("permalink")
+            )
+        )
+    if args.json:
+        print(json.dumps(messages, indent=2, sort_keys=True))
+        return 0
+    if not messages:
+        print("No messages matched.")
+        return 0
+    for message in messages:
+        print(
+            f"- {format_ts(message['ts'])} | #{message['channel']} | @{message['user']}"
+        )
+        text = message["text"].replace("\n", "\n  ")
+        if len(text) > 800:
+            text = text[:799].rstrip() + "..."
+        print(f"  {text}")
+        if message["permalink"]:
+            print(f"  {message['permalink']}")
+    return 0
+
+
+def fetch_history(
+    token: str, channel_id: str, channel_name: str, oldest: str | None, limit: int
+) -> list[dict]:
+    messages = []
+    cursor = None
+    while len(messages) < limit:
+        params = {
+            "channel": channel_id,
+            "limit": min(200, limit - len(messages)),
+            "oldest": oldest,
+        }
+        if cursor:
+            params["cursor"] = cursor
+        payload = api_get("conversations.history", params, token)
+        batch = payload.get("messages") or []
+        messages.extend(batch)
+        if not payload.get("has_more") or not batch:
+            break
+        cursor = (payload.get("response_metadata") or {}).get("next_cursor")
+        if not cursor:
+            break
+    messages = messages[:limit]
+    users: dict[str, str] = {}
+    normalized = [
+        normalize_message(message, channel_id, channel_name, token, users)
+        for message in messages
+    ]
+    normalized.sort(key=lambda item: float(item["ts"] or 0))
+    return normalized
+
+
+def cmd_history(args: argparse.Namespace) -> int:
+    token = load_token()
+    channel_id, channel_name = resolve_channel(args.channel, token)
+    oldest = parse_since(args.since)
+    messages = fetch_history(token, channel_id, channel_name, oldest, args.limit)
+    if args.json:
+        print(json.dumps(messages, indent=2, sort_keys=True))
+        return 0
+    if not messages:
+        print(f"No messages in #{channel_name}.")
+        return 0
+    for message in messages:
+        print(f"- {format_ts(message['ts'])} | @{message['user']}")
+        text = message["text"].replace("\n", "\n  ")
+        if len(text) > 1000:
+            text = text[:999].rstrip() + "..."
+        print(f"  {text}")
+        if message.get("reply_count"):
+            print(f"  ({message['reply_count']} replies, thread_ts={message['thread_ts']})")
+    return 0
+
+
+def parse_slack_link(value: str) -> tuple[str, str] | None:
+    parsed = urlparse(value)
+    match = re.search(r"/archives/([A-Z0-9]+)/p(\d{10})(\d{6})", parsed.path)
+    if not match:
+        return None
+    channel_id = match.group(1)
+    ts = f"{match.group(2)}.{match.group(3)}"
+    query = parse_qs(parsed.query)
+    if "thread_ts" in query and query["thread_ts"]:
+        ts = query["thread_ts"][0]
+    return channel_id, ts
+
+
+def cmd_thread(args: argparse.Namespace) -> int:
+    token = load_token()
+    link = parse_slack_link(args.channel_or_link)
+    ts = args.ts
+    if link:
+        channel_id, link_ts = link
+        ts = ts or link_ts
+        channel_name = channel_id
+    else:
+        channel_id, channel_name = resolve_channel(args.channel_or_link, token)
+    if not ts:
+        raise SlackError("thread needs a timestamp or a Slack message link")
+    payload = api_get(
+        "conversations.replies",
+        {"channel": channel_id, "ts": ts, "limit": 200},
+        token,
+    )
+    users: dict[str, str] = {}
+    messages = [
+        normalize_message(message, channel_id, channel_name, token, users)
+        for message in payload.get("messages") or []
+    ]
+    if args.json:
+        print(json.dumps(messages, indent=2, sort_keys=True))
+        return 0
+    if not messages:
+        print("No thread messages found.")
+        return 0
+    for message in messages:
+        print(f"- {format_ts(message['ts'])} | @{message['user']}")
+        print(f"  {message['text']}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--json", action="store_true", help="emit JSON")
+    parser = argparse.ArgumentParser(
+        description="Read-only Slack client (search, history, threads, channels)."
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    whoami = subparsers.add_parser("whoami", parents=[common], help="show auth identity")
+    whoami.set_defaults(handler=cmd_whoami)
+
+    channels = subparsers.add_parser("channels", parents=[common], help="list channels")
+    channels.add_argument("--query", help="filter by name or purpose")
+    channels.add_argument("--include-dms", action="store_true")
+    channels.add_argument("--limit", type=int, default=0, help="0 means all")
+    channels.set_defaults(handler=cmd_channels)
+
+    search = subparsers.add_parser("search", parents=[common], help="search messages")
+    search.add_argument("query")
+    search.add_argument("--limit", type=int, default=20)
+    search.add_argument("--sort", choices=("score", "timestamp"), default="score")
+    search.set_defaults(handler=cmd_search)
+
+    history = subparsers.add_parser("history", parents=[common], help="read channel history")
+    history.add_argument("channel", help="channel name or ID")
+    history.add_argument("--since", help="duration like 24h/7d or ISO timestamp")
+    history.add_argument("--limit", type=int, default=20)
+    history.set_defaults(handler=cmd_history)
+
+    thread = subparsers.add_parser("thread", parents=[common], help="read a thread")
+    thread.add_argument("channel_or_link", help="channel name/ID or Slack message link")
+    thread.add_argument("ts", nargs="?", help="message timestamp")
+    thread.set_defaults(handler=cmd_thread)
+
+    return parser
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    try:
+        return args.handler(args)
+    except SlackError as exc:
+        print(f"slack-read: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

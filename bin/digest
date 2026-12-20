@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""Pull-based daily digest store for background task output."""
+
+import argparse
+import os
+import re
+import sys
+import tempfile
+from datetime import date
+from pathlib import Path
+
+SOURCE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def digest_root() -> Path:
+    data_home = os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share"))
+    return Path(os.environ.get("DIGEST_DIR", str(Path(data_home) / "digest")))
+
+
+def entry_date_parse(value: str) -> str:
+    if not DATE_PATTERN.match(value):
+        raise argparse.ArgumentTypeError("date must be YYYY-MM-DD")
+    try:
+        date.fromisoformat(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+    return value
+
+
+def day_dir(entry_date: str) -> Path:
+    return digest_root() / "entries" / entry_date
+
+
+def add_entry(args: argparse.Namespace) -> int:
+    if not SOURCE_PATTERN.match(args.source):
+        print(f"digest add: invalid source name: {args.source}", file=sys.stderr)
+        return 2
+    body = sys.stdin.read()
+    if not body.strip():
+        print("digest add: empty input", file=sys.stderr)
+        return 1
+    if not body.endswith("\n"):
+        body += "\n"
+    target = day_dir(args.date) / f"{args.source}.md"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        "w", dir=target.parent, delete=False, prefix=f".{args.source}.", suffix=".tmp"
+    ) as handle:
+        handle.write(body)
+        temp_path = Path(handle.name)
+    temp_path.replace(target)
+    return 0
+
+
+def show_digest(args: argparse.Namespace) -> int:
+    entries_dir = day_dir(args.date)
+    entry_paths = sorted(entries_dir.glob("*.md")) if entries_dir.is_dir() else []
+    if not entry_paths:
+        print(f"No digest entries for {args.date}.")
+        return 0
+    print(f"# Daily digest - {args.date}")
+    for path in entry_paths:
+        print()
+        print(f"## {path.stem}")
+        print()
+        print(path.read_text().rstrip())
+    return 0
+
+
+def list_digests(args: argparse.Namespace) -> int:
+    entries_root = digest_root() / "entries"
+    if not entries_root.is_dir():
+        print("No digest entries.")
+        return 0
+    all_dates = sorted(
+        (p.name for p in entries_root.iterdir() if p.is_dir() and DATE_PATTERN.match(p.name)),
+        reverse=True,
+    )
+    dates = all_dates[: args.limit] if args.limit > 0 else all_dates
+    if not dates:
+        print("No digest entries.")
+        return 0
+    for entry_date in dates:
+        sources = sorted(p.stem for p in (entries_root / entry_date).glob("*.md"))
+        print(f"{entry_date}: {', '.join(sources)}")
+    return 0
+
+
+def print_path(args: argparse.Namespace) -> int:
+    print(day_dir(args.date) if args.date else digest_root())
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    today = str(date.today())
+    parser = argparse.ArgumentParser(description="Pull-based daily digest store.")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    add_parser = subparsers.add_parser("add", help="store markdown read from stdin")
+    add_parser.add_argument("source", help="entry name, e.g. scout or news")
+    add_parser.add_argument("--date", type=entry_date_parse, default=today)
+    add_parser.set_defaults(handler=add_entry)
+
+    show_parser = subparsers.add_parser("show", help="print a day's entries")
+    show_parser.add_argument("date", nargs="?", type=entry_date_parse, default=today)
+    show_parser.set_defaults(handler=show_digest)
+
+    list_parser = subparsers.add_parser("list", help="list days with entries")
+    list_parser.add_argument("--limit", type=int, default=14, help="days to show, 0 for all")
+    list_parser.set_defaults(handler=list_digests)
+
+    path_parser = subparsers.add_parser("path", help="print the digest directory")
+    path_parser.add_argument("date", nargs="?", type=entry_date_parse)
+    path_parser.set_defaults(handler=print_path)
+
+    return parser
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    return args.handler(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

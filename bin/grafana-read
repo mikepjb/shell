@@ -1,0 +1,388 @@
+#!/usr/bin/env python3
+"""Read-only Grafana client for alerts, dashboards, datasources, and queries."""
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import quote, urlencode
+from urllib.request import Request, urlopen
+
+HTTP_TIMEOUT_S = 30
+CONFIG_DIR = Path.home() / ".config" / "grafana"
+URL_FILE = CONFIG_DIR / "url"
+TOKEN_FILE = CONFIG_DIR / "token"
+
+
+class GrafanaError(RuntimeError):
+    pass
+
+
+def read_setting(env_names: tuple[str, ...], path: Path) -> str:
+    for name in env_names:
+        value = os.environ.get(name, "").strip()
+        if value:
+            return value
+    if path.is_file():
+        value = path.read_text().strip()
+        if value:
+            return value
+    return ""
+
+
+def load_config() -> tuple[str, str]:
+    url = read_setting(("GRAFANA_URL",), URL_FILE).rstrip("/")
+    token = read_setting(("GRAFANA_TOKEN", "GRAFANA_API_KEY"), TOKEN_FILE)
+    if not url:
+        raise GrafanaError(
+            "GRAFANA_URL is not set (env or ~/.config/grafana/url)"
+        )
+    if not token:
+        raise GrafanaError(
+            "GRAFANA_TOKEN is not set (env or ~/.config/grafana/token)"
+        )
+    return url, token
+
+
+def api_get(path: str, params: dict | None = None) -> object:
+    base_url, token = load_config()
+    query = urlencode({k: v for k, v in (params or {}).items() if v is not None})
+    url = f"{base_url}{path}" + (f"?{query}" if query else "")
+    request = Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+            "User-Agent": "grafana-read/1.0",
+        },
+    )
+    try:
+        with urlopen(request, timeout=HTTP_TIMEOUT_S) as response:
+            body = response.read().decode()
+    except HTTPError as exc:
+        raise GrafanaError(f"Grafana HTTP {exc.code} for {path}") from exc
+    except OSError as exc:
+        raise GrafanaError(f"Grafana request failed for {path}: {exc}") from exc
+    try:
+        return json.loads(body)
+    except json.JSONDecodeError as exc:
+        raise GrafanaError(f"Grafana returned non-JSON for {path}") from exc
+
+
+def parse_duration_seconds(value: str) -> float:
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)([smhdw])", value.strip().lower())
+    if not match:
+        raise GrafanaError(f"invalid duration: {value}")
+    factor = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}[match.group(2)]
+    return float(match.group(1)) * factor
+
+
+def parse_time(value: str, now: float) -> float:
+    text = value.strip().lower()
+    if text == "now":
+        return now
+    relative = re.fullmatch(r"now-(\d+(?:\.\d+)?)([smhdw])", text)
+    if relative:
+        return now - parse_duration_seconds(f"{relative.group(1)}{relative.group(2)}")
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise GrafanaError(f"invalid time: {value}") from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def epoch_text(seconds: float) -> str:
+    parsed = datetime.fromtimestamp(seconds, tz=timezone.utc).astimezone()
+    return parsed.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def cmd_health(args: argparse.Namespace) -> int:
+    payload = api_get("/api/health")
+    if args.json:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+        return 0
+    if not isinstance(payload, dict):
+        print(payload)
+        return 0
+    parts = [f"{key}={payload[key]}" for key in ("database", "version", "commit") if key in payload]
+    print("Grafana health: " + (", ".join(parts) or str(payload)))
+    return 0
+
+
+def cmd_datasources(args: argparse.Namespace) -> int:
+    payload = api_get("/api/datasources")
+    if not isinstance(payload, list):
+        raise GrafanaError("unexpected datasources response")
+    datasources = []
+    for item in payload:
+        if not isinstance(item, dict):
+            continue
+        datasource_type = str(item.get("type") or "")
+        if args.type and datasource_type != args.type:
+            continue
+        datasources.append({
+            "uid": item.get("uid"),
+            "name": item.get("name"),
+            "type": datasource_type,
+            "url": item.get("url"),
+            "is_default": bool(item.get("isDefault")),
+        })
+    datasources.sort(key=lambda item: str(item.get("name") or ""))
+    if args.json:
+        print(json.dumps(datasources, indent=2, sort_keys=True))
+        return 0
+    for datasource in datasources:
+        default = " [default]" if datasource["is_default"] else ""
+        print(
+            f"- {datasource['name']} (uid={datasource['uid']}, "
+            f"type={datasource['type']}){default}"
+        )
+    return 0
+
+
+def cmd_alerts(args: argparse.Namespace) -> int:
+    payload = api_get("/api/alertmanager/grafana/api/v2/alerts")
+    if not isinstance(payload, list):
+        raise GrafanaError("unexpected alerts response")
+    alerts = []
+    for item in payload:
+        if not isinstance(item, dict):
+            continue
+        labels = item.get("labels") or {}
+        annotations = item.get("annotations") or {}
+        status = item.get("status") or {}
+        silenced_by = status.get("silencedBy") or []
+        inhibited_by = status.get("inhibitedBy") or []
+        state = str(status.get("state") or "")
+        firing = state == "active" and not silenced_by and not inhibited_by
+        if args.firing_only and not firing:
+            continue
+        alerts.append({
+            "alertname": labels.get("alertname") or "unnamed",
+            "severity": labels.get("severity"),
+            "state": state,
+            "firing": firing,
+            "silenced_by": silenced_by,
+            "inhibited_by": inhibited_by,
+            "labels": labels,
+            "summary": annotations.get("summary") or annotations.get("description"),
+            "starts_at": item.get("startsAt"),
+            "ends_at": item.get("endsAt"),
+            "generator_url": item.get("generatorURL"),
+            "fingerprint": item.get("fingerprint"),
+        })
+    alerts.sort(key=lambda item: (not item["firing"], str(item["alertname"])))
+    if args.json:
+        print(json.dumps(alerts, indent=2, sort_keys=True))
+        return 0
+    if not alerts:
+        print("No matching alerts.")
+        return 0
+    for alert in alerts:
+        state = "FIRING" if alert["firing"] else (alert["state"] or "unknown")
+        severity = f" [{alert['severity']}]" if alert["severity"] else ""
+        print(f"- {state}{severity} {alert['alertname']} - {alert['starts_at']}")
+        if alert["summary"]:
+            print(f"  {alert['summary']}")
+        if alert["generator_url"]:
+            print(f"  {alert['generator_url']}")
+    return 0
+
+
+def cmd_dashboards(args: argparse.Namespace) -> int:
+    base_url, _ = load_config()
+    payload = api_get("/api/search", {"type": "dash-db", "query": args.query, "limit": args.limit})
+    if not isinstance(payload, list):
+        raise GrafanaError("unexpected dashboards response")
+    dashboards = [
+        {
+            "uid": item.get("uid"),
+            "title": item.get("title"),
+            "url": f"{base_url}{item.get('url') or ''}",
+            "folder": item.get("folderTitle"),
+            "tags": item.get("tags") or [],
+        }
+        for item in payload
+        if isinstance(item, dict)
+    ]
+    if args.json:
+        print(json.dumps(dashboards, indent=2, sort_keys=True))
+        return 0
+    for dashboard in dashboards:
+        folder = f" [{dashboard['folder']}]" if dashboard["folder"] else ""
+        print(f"- {dashboard['title']}{folder} - {dashboard['url']}")
+    return 0
+
+
+def query_prometheus(
+    uid: str, expression: str, start: float, end: float, step: str
+) -> dict:
+    step_value = step
+    if step == "auto":
+        step_seconds = max(1, int((end - start) / 250))
+        step_value = f"{step_seconds}s"
+    payload = api_get(
+        f"/api/datasources/proxy/uid/{quote(uid)}/api/v1/query_range",
+        {"query": expression, "start": start, "end": end, "step": step_value},
+    )
+    if not isinstance(payload, dict) or payload.get("status") != "success":
+        raise GrafanaError(f"prometheus query failed: {payload}")
+    return payload
+
+
+def query_loki(uid: str, expression: str, start: float, end: float, limit: int) -> dict:
+    payload = api_get(
+        f"/api/datasources/proxy/uid/{quote(uid)}/loki/api/v1/query_range",
+        {
+            "query": expression,
+            "start": str(int(start * 1_000_000_000)),
+            "end": str(int(end * 1_000_000_000)),
+            "limit": limit,
+            "direction": "backward",
+        },
+    )
+    if not isinstance(payload, dict) or payload.get("status") != "success":
+        raise GrafanaError(f"loki query failed: {payload}")
+    return payload
+
+
+def labels_text(labels: dict) -> str:
+    if not labels:
+        return "{}"
+    parts = []
+    for key in sorted(labels):
+        if key == "__name__":
+            continue
+        parts.append(f'{key}="{labels[key]}"')
+    return "{" + ", ".join(parts) + "}"
+
+
+def render_prometheus(payload: dict, series_limit: int) -> str:
+    result = (payload.get("data") or {}).get("result") or []
+    if not result:
+        return "No series returned."
+    lines = []
+    for series in result[:series_limit]:
+        metric = str((series.get("metric") or {}).get("__name__") or "")
+        labels = labels_text(series.get("metric") or {})
+        values = series.get("values") or []
+        if not values:
+            continue
+        try:
+            numeric = [float(value) for _, value in values]
+        except (TypeError, ValueError):
+            numeric = []
+        latest_ts, latest_value = values[-1]
+        summary = f"- {metric}{labels}: latest={latest_value} at {epoch_text(float(latest_ts))}"
+        if numeric:
+            summary += f" (min={min(numeric):g}, max={max(numeric):g}, points={len(numeric)})"
+        lines.append(summary)
+    if len(result) > series_limit:
+        lines.append(f"... {len(result) - series_limit} more series (use --json for all)")
+    return "\n".join(lines) if lines else "No series returned."
+
+
+def render_loki(payload: dict, line_limit: int) -> str:
+    result = (payload.get("data") or {}).get("result") or []
+    if not result:
+        return "No log streams returned."
+    lines = []
+    printed = 0
+    for stream in result:
+        labels = labels_text(stream.get("stream") or {})
+        values = stream.get("values") or []
+        lines.append(f"- stream {labels} ({len(values)} lines)")
+        for ts_ns, text in values:
+            if printed >= line_limit:
+                break
+            try:
+                seconds = int(ts_ns) / 1_000_000_000
+                timestamp = epoch_text(seconds)
+            except (TypeError, ValueError):
+                timestamp = str(ts_ns)
+            cleaned = str(text).replace("\n", " ")[:500]
+            lines.append(f"  {timestamp} {cleaned}")
+            printed += 1
+        if printed >= line_limit:
+            lines.append(f"... limited to {line_limit} lines")
+            break
+    return "\n".join(lines)
+
+
+def cmd_query(args: argparse.Namespace) -> int:
+    now = time.time()
+    start = parse_time(args.start, now)
+    end = parse_time(args.end, now)
+    if end <= start:
+        raise GrafanaError("--end must be after --start")
+    if args.type == "prometheus":
+        payload = query_prometheus(args.datasource, args.query, start, end, args.step)
+    else:
+        payload = query_loki(args.datasource, args.query, start, end, args.limit)
+    if args.json:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+        return 0
+    if args.type == "prometheus":
+        print(render_prometheus(payload, args.limit))
+    else:
+        print(render_loki(payload, args.limit))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--json", action="store_true", help="emit JSON")
+    parser = argparse.ArgumentParser(description="Read-only Grafana client.")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    health = subparsers.add_parser("health", parents=[common])
+    health.set_defaults(handler=cmd_health)
+
+    datasources = subparsers.add_parser("datasources", parents=[common])
+    datasources.add_argument("--type", help="filter by datasource type")
+    datasources.set_defaults(handler=cmd_datasources)
+
+    alerts = subparsers.add_parser("alerts", parents=[common])
+    alerts.add_argument("--firing-only", action="store_true")
+    alerts.set_defaults(handler=cmd_alerts)
+
+    dashboards = subparsers.add_parser("dashboards", parents=[common])
+    dashboards.add_argument("--query", default="")
+    dashboards.add_argument("--limit", type=int, default=50)
+    dashboards.set_defaults(handler=cmd_dashboards)
+
+    query = subparsers.add_parser("query", parents=[common])
+    query.add_argument("--datasource", required=True, help="datasource UID")
+    query.add_argument("--type", choices=("prometheus", "loki"), default="prometheus")
+    query.add_argument("--query", required=True, help="PromQL or LogQL expression")
+    query.add_argument("--start", default="now-1h")
+    query.add_argument("--end", default="now")
+    query.add_argument("--step", default="auto", help="prometheus step, e.g. 60s")
+    query.add_argument("--limit", type=int, default=100, help="series or log lines")
+    query.set_defaults(handler=cmd_query)
+
+    return parser
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    try:
+        return args.handler(args)
+    except GrafanaError as exc:
+        print(f"grafana-read: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

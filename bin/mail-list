@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""List Maildir message headers for tidying; never reads bodies or writes mail."""
+
+import argparse
+import fnmatch
+import json
+import os
+import re
+import sys
+from datetime import datetime, timezone
+from email import policy
+from email.parser import BytesHeaderParser
+from email.utils import getaddresses, parsedate_to_datetime
+from pathlib import Path
+
+MAX_HEADER_BYTES = 131072
+
+
+class MailError(RuntimeError):
+    pass
+
+
+def default_maildir() -> Path:
+    return Path(
+        os.environ.get(
+            "MAIL_LIST_MAILDIR",
+            str(Path.home() / "Maildir" / "Proton" / "INBOX"),
+        )
+    )
+
+
+def parse_when(value: str | None, now: datetime) -> datetime | None:
+    if not value:
+        return None
+    match = re.fullmatch(r"(\d+)([smhdw])", value.strip().lower())
+    if match:
+        seconds = {
+            "s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800
+        }[match.group(2)] * int(match.group(1))
+        return now.timestamp() - seconds
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise MailError(f"invalid --since value: {value}") from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def read_header_bytes(path: Path) -> bytes:
+    chunks = []
+    total = 0
+    with path.open("rb") as handle:
+        while total < MAX_HEADER_BYTES:
+            line = handle.readline()
+            if not line or line in (b"\n", b"\r\n"):
+                break
+            chunks.append(line)
+            total += len(line)
+    return b"".join(chunks)
+
+
+def is_unread(path: Path) -> bool:
+    if path.parent.name == "new":
+        return True
+    suffix = path.name.rsplit(":", 1)[-1] if ":" in path.name else ""
+    return "S" not in suffix
+
+
+def message_summary(path: Path) -> dict | None:
+    try:
+        raw_headers = read_header_bytes(path)
+        message = BytesHeaderParser(policy=policy.default).parsebytes(raw_headers)
+    except OSError:
+        return None
+    senders = [
+        address for _, address in getaddresses(message.get_all("from", [])) if address
+    ]
+    sender = senders[0] if senders else "(unknown sender)"
+    subject = str(message.get("subject") or "").replace("\n", " ").strip()
+    parsed_date = None
+    date_header = message.get("date")
+    if date_header:
+        try:
+            parsed_date = parsedate_to_datetime(str(date_header))
+        except (TypeError, ValueError):
+            parsed_date = None
+    if parsed_date is not None:
+        if parsed_date.tzinfo is None:
+            parsed_date = parsed_date.replace(tzinfo=timezone.utc)
+        timestamp = parsed_date.timestamp()
+    else:
+        try:
+            timestamp = path.stat().st_mtime
+        except OSError:
+            timestamp = 0.0
+    return {
+        "timestamp": timestamp,
+        "date": datetime.fromtimestamp(timestamp, tz=timezone.utc)
+        .astimezone()
+        .isoformat(timespec="seconds"),
+        "sender": sender,
+        "senders": senders,
+        "subject": subject,
+        "unread": is_unread(path),
+        "path": str(path),
+    }
+
+
+def iter_message_paths(maildir: Path) -> list[Path]:
+    if not maildir.is_dir():
+        raise MailError(f"maildir not found: {maildir}")
+    paths: list[Path] = []
+    for subdir_name in ("new", "cur"):
+        subdir = maildir / subdir_name
+        if subdir.is_dir():
+            paths.extend(
+                path for path in subdir.iterdir()
+                if path.is_file() and not path.name.startswith(".")
+            )
+    return paths
+
+
+def collect_messages(args: argparse.Namespace, now: datetime) -> list[dict]:
+    maildir = Path(args.maildir) if args.maildir else default_maildir()
+    since_ts = parse_when(args.since, now)
+    pattern = args.sender.lower() if args.sender else None
+    subject_filter = args.subject.lower() if args.subject else None
+    messages = []
+    for path in iter_message_paths(maildir):
+        summary = message_summary(path)
+        if summary is None:
+            continue
+        if since_ts is not None and summary["timestamp"] < since_ts:
+            continue
+        if pattern and not any(
+            fnmatch.fnmatchcase(sender.lower(), pattern) for sender in summary["senders"]
+        ):
+            continue
+        if args.unread_only and not summary["unread"]:
+            continue
+        if subject_filter and subject_filter not in summary["subject"].lower():
+            continue
+        messages.append(summary)
+    messages.sort(key=lambda item: item["timestamp"], reverse=True)
+    return messages
+
+
+def aggregate_senders(messages: list[dict], limit: int) -> list[dict]:
+    groups: dict[str, dict] = {}
+    for message in messages:
+        sender = message["sender"]
+        group = groups.get(sender)
+        if group is None:
+            group = {
+                "sender": sender,
+                "count": 0,
+                "unread": 0,
+                "latest_date": message["date"],
+                "latest_subject": message["subject"],
+            }
+            groups[sender] = group
+        group["count"] += 1
+        if message["unread"]:
+            group["unread"] += 1
+    senders = sorted(
+        groups.values(),
+        key=lambda group: (group["count"], group["unread"]),
+        reverse=True,
+    )
+    return senders[:limit] if limit > 0 else senders
+
+
+def serialize_message(message: dict) -> dict:
+    return {
+        "date": message["date"],
+        "sender": message["sender"],
+        "senders": message["senders"],
+        "subject": message["subject"],
+        "unread": message["unread"],
+        "path": message["path"],
+    }
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    now = datetime.now(timezone.utc)
+    messages = collect_messages(args, now)
+    if args.by_sender:
+        senders = aggregate_senders(messages, args.limit)
+        if args.json:
+            print(json.dumps(senders, indent=2, sort_keys=True))
+            return 0
+        for group in senders:
+            print(
+                f"- {group['sender']} - {group['count']} messages, "
+                f"{group['unread']} unread, latest {group['latest_date'][:10]}: "
+                f"{group['latest_subject'][:100]}"
+            )
+        return 0
+    if args.limit > 0:
+        messages = messages[: args.limit]
+    if args.json:
+        print(json.dumps([serialize_message(message) for message in messages], indent=2, sort_keys=True))
+        return 0
+    if not messages:
+        print("No matching messages.")
+        return 0
+    for message in messages:
+        marker = "unread" if message["unread"] else "read"
+        print(
+            f"- {message['date'][:10]} | {marker} | {message['sender']} | "
+            f"{message['subject'][:120]}"
+        )
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--maildir", help="Maildir folder containing cur/ and new/")
+    parser.add_argument("--since", help="duration like 7d/24h or ISO timestamp")
+    parser.add_argument("--sender", help="case-insensitive shell pattern for sender")
+    parser.add_argument("--subject", help="case-insensitive subject substring")
+    parser.add_argument("--unread-only", action="store_true")
+    parser.add_argument("--limit", type=int, default=50, help="0 means all")
+    parser.add_argument("--by-sender", action="store_true", help="group counts by sender")
+    parser.add_argument("--json", action="store_true", help="emit JSON")
+    return parser
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    try:
+        return cmd_list(args)
+    except MailError as exc:
+        print(f"mail-list: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
