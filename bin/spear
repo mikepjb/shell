@@ -134,9 +134,11 @@ def render(terminal, choices, matches, query, cursor, slots):
     for slot in range(slots):
         if slot < len(matches):
             index, start, end = matches[slot]
-            line, _ = display(choices[index], width, start, end)
             if slot == cursor:
-                line = "\x1b[7m" + line + "\x1b[0m"
+                line, _ = display(choices[index], width)
+                line = "\x1b[33m" + line + "\x1b[0m"
+            else:
+                line, _ = display(choices[index], width, start, end)
             lines.append(line)
         else:
             lines.append("")

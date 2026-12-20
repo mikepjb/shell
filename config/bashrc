@@ -89,6 +89,7 @@ alias gd='gh pr create --draft --fill'
 alias gw='gh pr view --web'
 alias gpm='cd "${GOPATH:-$HOME/go}/pkg/mod"'
 alias zim='zig init --minimal'
+alias c='crush'
 [[ $(command -v xdg-open) ]] && alias open=xdg-open
 
 viw() { vim $(which "$1"); }

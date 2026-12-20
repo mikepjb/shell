@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# Crush configuration. Loaded by every Crush start on every machine.
+#
+# Machine profile, written by reload:
+#   full        every provider in the model catalog, plus local providers
+#   restricted  ChatGPT (OpenAI) sign-in and machine-local providers only
+#
+# Opt a machine into the full profile by reloading with
+# CRUSH_MACHINE_PROFILE=full.
+profile=restricted
+profile_file="$HOME/.config/crush/profile"
+if [[ -f $profile_file ]]; then
+    profile=$(<"$profile_file")
+fi
+case $profile in
+full | restricted) ;;
+*)
+    printf 'crushrc: unknown machine profile: %s\n' "$profile" >&2
+    exit 1
+    ;;
+esac
+
+# The model catalog activates a provider whenever its API key resolves from
+# the environment, so an allowlist means disabling every catalog provider we
+# do not want. Keep this list in step with `crush models`: a provider added
+# to the catalog later must be appended here or it leaks into the restricted
+# profile.
+if [[ $profile == restricted ]]; then
+    blocked_providers=(
+        fireworks hyper aihubmix alibaba-singapore alibaba-us amd-tokenlab
+        anthropic atlascloud avian azure baseten bedrock bedrock-europe
+        cerebras chutes copilot coralbricks cortecs deepseek gemini groq
+        huggingface ionet kimi-coding minimax minimax-china mistral moonshot
+        nebius neuralwatt opencode-go opencode-zen openrouter pareto
+        qiniucloud scaleway synthetic venice vercel vertexai xai xiaomi-mimo
+        zai zhipu zhipu-coding
+    )
+    for blocked_provider in "${blocked_providers[@]}"; do
+        provider add "$blocked_provider" --disable true
+    done
+fi
+
+# Machine-local providers (ollama, lmstudio, llamacpp, ...) live outside the
+# dotfiles repo. Example:
+#
+#   provider add ollama --type ollama --base-url http://127.0.0.1:11434
+local_sh="$HOME/.config/crush/local.sh"
+if [[ -f $local_sh ]]; then
+    source "$local_sh"
+fi
+
+# Model slots. A model profile picks the pair; "default" follows the machine
+# profile (Hyper slots on full, ChatGPT/OpenAI slots on restricted). Pick one
+# for a single session with CRUSH_MODEL_PROFILE=<name> crush, or persist one
+# in ~/.config/crush/model-profile (the cmodel shell function does this).
+# The TUI can also switch models mid-session; that choice wins while it runs.
+model_profile=${CRUSH_MODEL_PROFILE:-}
+if [[ -z $model_profile && -f "$HOME/.config/crush/model-profile" ]]; then
+    model_profile=$(<"$HOME/.config/crush/model-profile")
+fi
+
+# Hyper-backed combos need the full machine profile: the restricted one
+# disables the Hyper provider, so those models would fail to resolve.
+case $model_profile in
+    qwen | glm | glm-flash | deepseek)
+        if [[ $profile != full ]]; then
+            printf 'crushrc: model profile "%s" needs the full machine profile\n' \
+                "$model_profile" >&2
+            exit 1
+        fi
+        ;;
+esac
+
+case $model_profile in
+    '' | default)
+        if [[ $profile == full ]]; then
+            model large hyper/prism
+            small_model=hyper/prism-flash
+        else
+            model large openai/gpt-6.1-sol
+            small_model=openai/gpt-6-luna
+            small_effort=low
+        fi
+        ;;
+    qwen)
+        model large hyper/qwen4-max
+        small_model=hyper/qwen3.8-flash
+        ;;
+    glm)
+        model large hyper/glm-5.4
+        small_model=hyper/glm-5.3-flash
+        ;;
+    glm-flash)
+        model large hyper/glm-5.3-flash
+        small_model=hyper/glm-5.3-flash
+        ;;
+    deepseek)
+        model large hyper/deepseek-v4.1-flash-1214
+        small_model=hyper/deepseek-v4.1-flash-1017-economy
+        ;;
+    luna)
+        model large openai/gpt-6.1-sol
+        small_model=openai/gpt-6-luna
+        small_effort=low
+        ;;
+    *)
+        printf 'crushrc: unknown model profile: %s\n' "$model_profile" >&2
+        exit 1
+        ;;
+esac
+
+small_args=("$small_model")
+if [[ -n ${small_effort:-} ]]; then
+    small_args+=(--reasoning-effort "$small_effort")
+fi
+model small "${small_args[@]}"
+
+# Delegated slices (crush-worker) read the worker model from these.
+export CRUSH_SMALL_MODEL="$small_model"
+export CRUSH_SMALL_EFFORT="${small_effort:-}"
+
+# Global instructions and skills (both linked by reload).
+option global-context-path "$HOME/.config/crush/AGENTS.md"
+option global-skill-path "$HOME/.config/crush/skills"
+
+# Normal mode: interactive edits and commands prompt. Read-only tools and a
+# few harmless commands never prompt.
+permissions allow view ls grep glob
+permissions safe "git status" "git diff" "git log" "rg" "ls"
+
+option ui compact true
+option ui diff unified
+option ui exit-banner compact
