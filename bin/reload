@@ -63,6 +63,25 @@ if [[ -f "$HOME/.notes/spell.utf-8.add" ]]; then
 fi
 
 # ------------------------------------------------------------------------------
+section 'Resetting crush state overrides'
+
+# Crush merges its global state file (~/.local/share/crush/crush.json) after
+# crushrc, so persisted UI selections there override what crushrc declares.
+# Drop just the shadowing keys: model selection, its recent-picks history, and
+# the TUI compact toggle (crushrc sets `option ui compact true`). Providers and
+# their OAuth tokens, plus unrelated preferences, are left intact.
+crush_state="${CRUSH_GLOBAL_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/crush}/crush.json"
+if [[ -f $crush_state ]] && command -v jq >/dev/null 2>&1; then
+    if tmp=$(mktemp "$crush_state.XXXXXX"); then
+        if jq 'del(.models, .recent_models, .options.tui.compact_mode)' "$crush_state" >"$tmp"; then
+            mv "$tmp" "$crush_state"
+        else
+            rm -f "$tmp"
+        fi
+    fi
+fi
+
+# ------------------------------------------------------------------------------
 section 'Symlinking scripts from ./bin'
 
 for bin_file in "$shell_repo_root/bin/"*; do

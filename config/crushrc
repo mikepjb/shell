@@ -40,13 +40,31 @@ if [[ $profile == restricted ]]; then
     done
 fi
 
-if [[ -eq "$(cat /etc/hostname)" "mikepjb-laptop" ]]; then
-    model large hyper/deepseek-v4.1-flash-1214
-    model small hyper/qwen4-35b-a3b
-else
+provider add llamacpp --type llamacpp --base-url "http://127.0.0.1:7777/v1"
+model add llamacpp/qwen4-35b-a3b --name "qwen4-35b-a3b" --context-window 128000
+
+if [[ -n ${CRUSH_LOCAL_ONLY:-} ]]; then
+    # Local-only launch via the `cl` alias: drop catalog providers and use
+    # llama.cpp for every slot. The alias pairs this with an isolated
+    # CRUSH_GLOBAL_DATA so the shared global state is neither read nor written.
+    option default-providers false
+    model large llamacpp/qwen4-35b-a3b
+    model small llamacpp/qwen4-35b-a3b
+elif [[ $profile == restricted ]]; then
     model large openai/gpt-6.2-sol --reasoning-effort high
     model small openai/gpt-6-luna --reasoning-effort high
+else
+    model large hyper/deepseek-v4.1-flash-1214
+    model small hyper/qwen4-35b-a3b
 fi
+
+# Add an MCP server
+# TODO make the URL a ~/.bashrc.local and echo/warn about it?
+
+# mcp add github \
+#   --type http \
+#   --url "https://api.githubcopilot.com/mcp/" \
+#   --header Authorization "Bearer $GITHUB_TOKEN"
 
 # Global instructions and skills (both linked by reload).
 option global-context-path "$HOME/.config/crush/AGENTS.md"

@@ -1,5 +1,6 @@
 ---
 name: simplification
+description: Review the diff for simplification opportunities
 disable-model-invocation: true
 user-invocable: true
 ---

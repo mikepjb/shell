@@ -90,6 +90,9 @@ alias gw='gh pr view --web'
 alias gpm='cd "${GOPATH:-$HOME/go}/pkg/mod"'
 alias zim='zig init --minimal'
 alias c='crush'
+# Local-only crush: llama.cpp only, with a separate global state dir so it
+# never reads persisted picks or writes its own into the shared state.
+alias cl='CRUSH_LOCAL_ONLY=1 CRUSH_GLOBAL_DATA="${XDG_DATA_HOME:-$HOME/.local/share}/crush-local" crush'
 [[ $(command -v xdg-open) ]] && alias open=xdg-open
 
 viw() { vim $(which "$1"); }
