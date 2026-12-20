@@ -81,6 +81,8 @@ alias kc='kubectl config current-context'
 alias ks='kubectl config use-context $(k config get-contexts -o "name" | spear)'
 alias reload='~/.local/bin/reload && source ~/.bashrc'
 alias gc='git ls-files | ctags -L -' # generate ctags
+# Vimdiff: ]c jumps to the next change, [c to the previous change.
+alias review='git difftool --no-prompt'
 alias gr='cd $(git rev-parse --show-toplevel || echo \".\")'
 alias gn='cd ~/.notes'
 alias dl='cd ~/Downloads'

@@ -43,6 +43,8 @@
   rebase = true
 [push]
   autoSetupRemote = true
+[diff]
+  tool = vimdiff
 [commit]
   template = ~/.gitmessage
 [color "status"]
