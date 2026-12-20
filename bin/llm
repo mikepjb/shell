@@ -11,11 +11,11 @@ set -euo pipefail
 #   LLM_MTP=0 llm gemma
 #   LLM_DRAFT_MAX=4 llm gemma
 #   LLM_CONTEXT=32768 llm gemma
-#   LLM_MTP=1 llm qwen4  # Linux defaults to MTP off for the GPU baseline
+#   LLM_MTP=0 llm qwen4  # Compare GPU generation without MTP
 #
 # Requires: hf, llama.cpp v1.2.0+ with Vulkan (Linux) or Metal (macOS).
-# Qwen4 downloads ~32 GB on Linux (IQ4_XS), ~36 GB on macOS (Q4_K_XL),
-# including its Engram table. Keep both shards adjacent on SSD.
+# Qwen4 downloads ~32 GB (IQ4_XS), including its Engram table.
+# Keep both shards adjacent on SSD.
 #
 # Optional Linux TTM experiment (manual, model stopped; requires sudo):
 #   original=$(< /sys/module/ttm/parameters/pages_limit)
@@ -26,6 +26,12 @@ set -euo pipefail
 # Restore after stopping the model, in the same shell (or reboot):
 #   printf '%s\n' "$original" | sudo tee /sys/module/ttm/parameters/pages_limit
 # Original on this laptop: 4011378. Leave page_pool_size unchanged.
+# To persist on this systemd-boot laptop (manual, requires sudo):
+#   sudoedit /boot/loader/entries/arch.conf
+# Append ttm.pages_limit=6553600 to the existing options line, keeping
+# amdgpu.gttsize=22528 and all other options. No initramfs rebuild needed.
+# After reboot, verify /sys/module/ttm/parameters/pages_limit is 6553600.
+# Remove only ttm.pages_limit=6553600 from that line to undo on next boot.
 # Never change kernel settings automatically; stop on swap thrashing/stalls.
 
 profile=${1:-${LLM_MODEL:-qwen4}}
@@ -37,13 +43,13 @@ model_filename_extra=""
 gpu_layers=${LLM_GPU_LAYERS:-99}
 model_args=()
 mtp_args=()
-mtp_default=1
 
 case "$profile" in
     qwen4)
+        context=${LLM_CONTEXT:-131072}
         model_ref="qwen4-35b-a3b"
         model_repo="unsloth/Qwen4-35B-A3B-GGUF"
-        model_filename="UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+        model_filename="UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
 
         # Keep the 11.52 GB Engram table off GPU: in RAM on macOS,
         # SSD-backed via lazy reads on the 32 GB Linux laptop.
@@ -53,10 +59,7 @@ case "$profile" in
                 model_args+=(-ot per_layer_token_embd=CPU --lazy-mode off)
                 ;;
             *)
-                model_filename="UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
                 gpu_layers=${LLM_GPU_LAYERS:-all}
-                context=${LLM_CONTEXT:-65536}
-                mtp_default=0
                 # RADV otherwise exposes only 15 GiB as device-local here;
                 # unified heaps expose 22.5 GiB. Set to false to compare.
                 export radv_enable_unified_heap_on_apu=${radv_enable_unified_heap_on_apu:-true}
@@ -72,7 +75,7 @@ case "$profile" in
         model_filename_extra="${model_filename/00001-of/00002-of}"
 
         # Qwen4 includes its MTP head; no separate draft download needed.
-        if [[ "${LLM_MTP:-$mtp_default}" == "1" ]]; then
+        if [[ "${LLM_MTP:-1}" == "1" ]]; then
             mtp_args=(
                 --spec-type draft-mtp
                 --spec-draft-n-max "${LLM_DRAFT_MAX:-2}"

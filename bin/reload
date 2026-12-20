@@ -156,6 +156,22 @@ for tool in "${required_tools[@]}"; do
 done
 
 # ------------------------------------------------------------------------------
+section 'checking GPU memory configuration'
+
+# This laptop uses systemd-boot. Keep privileged boot changes manual.
+gpu_boot_entry=/boot/loader/entries/arch.conf
+if [[ "$(uname -s)" == Linux && -r "$gpu_boot_entry" ]]; then
+    if ! grep -E '^[[:space:]]*options[[:space:]]' "$gpu_boot_entry" |
+        grep -Eq '(^|[[:space:]])ttm\.pages_limit=6553600([[:space:]]|$)'; then
+        printf '\033[31mMissing TTM boot setting for llm: ttm.pages_limit=6553600\033[0m\n'
+        printf '%s\n' \
+            "  sudoedit $gpu_boot_entry" \
+            '  Append ttm.pages_limit=6553600 to the options line; keep other options.' \
+            '  Reboot, then verify: grep . /sys/module/ttm/parameters/pages_limit'
+    fi
+fi
+
+# ------------------------------------------------------------------------------
 section 'checking blocked websites'
 
 # Keep this manual: reload should not request sudo or edit system files.
