@@ -4,13 +4,19 @@ COL_WIDTH=45  # Total width for each column
 TOP_N=15      # How many rows to show per section
 
 get_line_counts() {
-    git ls-files -z | xargs -0 wc -l 2>/dev/null | awk '
+    git ls-files -z -- . ':!vendor' | xargs -0 -r wc -l 2>/dev/null | awk '
         $2 != "total" && $2 != "" {
             n = split($2, a, ".");
             ext = (n > 1) ? a[n] : "no_ext";
             sum[ext] += $1
         }
         END { for (e in sum) printf "%-8d %s\n", sum[e], e }' | sort -rn | head -n "$TOP_N"
+}
+
+get_vendor_lines() {
+    git ls-files -z -- vendor | xargs -0 -r wc -l 2>/dev/null | awk '
+        $2 != "total" && $2 != "" { sum += $1 }
+        END { print sum + 0 }'
 }
 
 get_pace() {
@@ -78,3 +84,4 @@ print_section "CHANGES (1YR)" "HOTSPOTS (BUG FIXES)" "get_file_changes" "get_hot
 print_section "AUTHORS (ALL TIME)" "AUTHORS (6 MONTHS)" "get_authors" "get_authors '6 months ago'"
 
 echo "--------------------------------------------------------------------------------"
+echo "Vendor lines: $(get_vendor_lines)"
