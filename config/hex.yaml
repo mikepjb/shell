@@ -1,10 +1,46 @@
-provider: openai
-model: gpt-6.2-sol
-context_exchanges: 128
+default_profile: personal
+profiles:
+    personal:
+        providers:
+            - hyper
+            - openai
+            - google
+            - llamacpp
+        orchestrator:
+            provider: hyper
+            model: deepseek-v4.1-flash-1214
+        subagent:
+            provider: hyper
+            model: prism-flash
+    work:
+        providers:
+            - google
+            - openai
+        models:
+            - provider: google
+              model: gemini-neon
+            - provider: openai
+              model: sol
+            - provider: openai
+              model: luna
+        orchestrator:
+            provider: google
+            model: gemini-neon
+        subagent:
+            provider: openai
+            model: luna
+tool_rounds_max: 128
+context_tokens_max: 128000
+accent_color: '#78a9ff'
 providers:
+    google:
+        base_url: https://generativelanguage.googleapis.com/v1beta/openai
     hyper:
         base_url: https://hyper.charm.land/v1
+        allowed_hosts:
+            - mikepjb-laptop
     llamacpp:
         base_url: http://127.0.0.1:7777/v1
     openai:
         base_url: https://api.openai.com/v1
+        protocol: openai-responses
